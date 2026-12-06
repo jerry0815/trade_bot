@@ -7,7 +7,6 @@ import numpy as np
 import pandas as pd
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-import bot
 from backtest.strat_backtest import SMATrendFollowing
 
 
@@ -39,14 +38,12 @@ def test_break_today_is_reported_today_without_t2():
     st = _stats(UPTREND + [80.0])
     assert st["trend"] == "BEARISH"
     assert (st["action"], st["position"], st["signal_changed"]) == ("SELL/CASH", "invested", True)
-    assert "confirmed, SELL at next open" in bot.status_note(st["trend"], st)
 
 
 def test_single_close_below_band_is_unconfirmed_with_t2():
     st = _stats(UPTREND + [80.0], t2_confirmation=True)
     assert st["trend"] == "BEARISH"
     assert (st["action"], st["position"], st["signal_changed"]) == ("BUY/HOLD", "invested", False)
-    assert "not confirmed yet" in bot.status_note(st["trend"], st)
 
 
 def test_second_close_below_band_confirms_with_t2():

@@ -21,21 +21,6 @@ def refresh_live_index_data():
     for ticker in LIVE_INDEX_TICKERS:
         get_cached_data(ticker, refresh=True, persist=False)
 
-def status_note(trend, stats):
-    """Explains a Status that disagrees with the Duration line. Status is
-    today's close against the ATR band; the position only flips after the
-    T+2 confirmation, so a single close outside the band leaves it as is."""
-    if stats.get("signal_changed"):
-        verb = "BUY" if stats["action"].startswith("BUY") else "SELL"
-        return f" — confirmed, {verb} at next open"
-    invested_next = stats.get("action", "").startswith("BUY")
-    if trend == "BEARISH" and invested_next:
-        return " — below lower band, sell not confirmed yet (needs 2 closes in a row)"
-    if trend == "BULLISH" and not invested_next:
-        return " — above upper band, buy not confirmed yet (needs 2 closes in a row)"
-    return ""
-
-
 def _frac_label(x):
     """1/3 -> "1/3", 1.0 -> "100%"; keeps the report readable for any keep."""
     if x >= 1.0 - 1e-9:
@@ -87,8 +72,19 @@ def format_account_action(label, stats, leveraged_ticker="TQQQ", defensive="SHY 
     return (
         f"• {label}: **{a2_action_text(stats, leveraged_ticker)}**{tag}\n"
         f"  Target at next open: {target} (today: {today}) | "
-        f"Base signal: {stats['base_action']}"
+        f"Base signal: {stats['base_action']}\n"
+        f"  {signal_duration_text(stats)}"
     )
+
+
+def signal_duration_text(stats):
+    """How long this account's own signal (pre-A2 dual-signal, after the stop
+    for D) has been in or out. Counted on execution days: an exit's first day
+    is the open it sold at."""
+    side = "IN" if stats["base_position"] == "invested" else "OUT"
+    since = "since" if side == "IN" else "exited"
+    return (f"Signal: {side} — {since} {stats['state_since']} "
+            f"({stats['days_in_current_state']} trading days)")
 
 
 def generate_market_report(strategy, strategy_d, strategy_d_notax, monitor_ticker="QQQ", leveraged_ticker="TQQQ", sp500_ticker="SPY"):
@@ -136,13 +132,14 @@ def generate_market_report(strategy, strategy_d, strategy_d_notax, monitor_ticke
     date_str = pd.Timestamp.now().strftime("%Y-%m-%d")
 
     def format_signal_section(title, ticker, stats):
-        state_label = stats.get("position", "N/A")
-        streak_days = stats.get("days_in_current_state", 0)
-        state_since = stats.get("state_since", "N/A")
-        
+        # Band reading only. This section used to print the streak of a
+        # separate single-index T+2 strategy, which no account follows: it
+        # kept saying "invested" after both accounts had exited. Each
+        # account's own signal duration is printed under RECOMMENDED ACTION.
         trend = stats.get('trend', 'N/A')
         emoji = "🟩" if trend == "BULLISH" else "🟥" if trend == "BEARISH" else "🟨"
-        trend_note = status_note(trend, stats)
+        band = {"BULLISH": " — close above upper band",
+                "BEARISH": " — close below lower band"}.get(trend, " — inside the band")
         
         upper = stats.get('upper_bound', 0.0)
         lower = stats.get('lower_bound', 0.0)
@@ -151,8 +148,7 @@ def generate_market_report(strategy, strategy_d, strategy_d_notax, monitor_ticke
             f"📈 **{title} ({ticker})**\n"
             f"• Price: {stats['qqq_price']:.2f} | SMA(200): {stats.get('current_sma', 0.0):.2f}\n"
             f"• ATR Channel: {lower:.2f} - {upper:.2f}\n"
-            f"• Status: **{trend}** {emoji}{trend_note}\n"
-            f"• Duration: {streak_days} trading days {state_label} (since {state_since})"
+            f"• Status: **{trend}** {emoji}{band}"
         )
 
     def format_trailing_stop(ts):

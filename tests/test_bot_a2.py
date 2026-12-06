@@ -133,7 +133,9 @@ def test_next_open_view_agrees_with_backtest_history(monkeypatch):
 def _st(state, f_today, f_next, k_next=-1, base="SELL/CASH"):
     return {"a2_state": state, "a2_fraction_today": f_today, "a2_fraction_next": f_next,
             "a2_day_next": k_next, "a2_keep": K, "a2_hold": 20, "base_action": base,
-            "signal_changed": state in ("exit", "rebuy", "final", "entry")}
+            "signal_changed": state in ("exit", "rebuy", "final", "entry"),
+            "base_position": "invested" if state in ("full", "exit") else "in cash",
+            "days_in_current_state": 7, "state_since": "2026-11-20"}
 
 
 @pytest.mark.parametrize("st, text", [
@@ -172,7 +174,8 @@ def test_format_account_action_lines():
     line = bot.format_account_action("Taxable", _st("exit", 1, K, 0), "TQQQ", "GLD")
     assert line == ("• Taxable: **Exit signal — SELL 2/3 at next open, keep 1/3 (A2 day 0/20)**"
                     " 🔄 (trade at next open)\n"
-                    "  Target at next open: 1/3 TQQQ, rest in GLD (today: 100%) | Base signal: SELL/CASH")
+                    "  Target at next open: 1/3 TQQQ, rest in GLD (today: 100%) | Base signal: SELL/CASH\n"
+                    "  Signal: IN — since 2026-11-20 (7 trading days)")
     full = bot.format_account_action("Taxable", _st("full", 1, 1, base="BUY/HOLD"), "TQQQ", "GLD")
     assert "🔄" not in full and "Target at next open: 100% TQQQ (today: 100%)" in full
     cash = bot.format_account_action("Taxable", _st("cash", 0, 0), "TQQQ", "GLD")
@@ -205,3 +208,23 @@ def test_report_stop_exit_alerts_only_tax_advantaged(monkeypatch):
     assert "Trade at next open: tax-advantaged account" in msg
     tax_adv, taxable = msg.split("RECOMMENDED ACTION")[1].split("• Taxable account")
     assert "SELL 2/3 at next open" in tax_adv and "**Hold 100% TQQQ**" in taxable
+
+
+# --- signal duration -------------------------------------------------------------
+
+def test_account_duration_counts_from_the_exit_not_the_old_holding(monkeypatch):
+    # 6 closes far below the band: the exit executes at the 2nd bar's open,
+    # so on the last bar the signal has been out for 5 trading days.
+    closes = UPTREND + [CRASH] * 6
+    st = _stats(monkeypatch, closes)
+    idx = pd.bdate_range("2025-01-01", periods=len(closes))
+    assert (st["base_position"], st["days_in_current_state"]) == ("in cash", 5)
+    assert st["state_since"] == idx[-5].strftime("%Y-%m-%d")
+    assert bot.signal_duration_text(st) == f"Signal: OUT — exited {idx[-5]:%Y-%m-%d} (5 trading days)"
+
+
+def test_report_shows_account_durations_and_no_stale_index_duration(monkeypatch):
+    msg = _report(monkeypatch, UPTREND + [CRASH] * 6)
+    assert "Duration:" not in msg          # old single-index T+2 streak is gone
+    assert msg.split("RECOMMENDED ACTION")[1].count("Signal: OUT — exited") == 2
+    assert "close below lower band" in msg
