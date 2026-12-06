@@ -838,6 +838,70 @@ class DualSignalAgreement(BaseStrategy):
         stats["trailing_stop"] = self._trailing_stop_status(self.df_next, price=gspc_close)
         return stats
 
+def partial_exit(inm, keep=1/3, hold=20):
+    """A2 staged exit. Maps an execution-day in_market series to a per-day
+    exposure fraction f in {0, keep, 1}.
+
+    Day 0 is the first False after a True (the exit day): sell 1 - keep at
+    that open and keep `keep`. If in_market turns True again on days 1..hold-1,
+    exposure returns to 1 that day (in_market is already the execution-day
+    column, so that is the open after the re-entry signal). Further exit
+    signals inside the window do not clear the remainder early. On day `hold`
+    the remainder is sold, whatever the trend state is.
+    """
+    return partial_exit_days(inm, keep=keep, hold=hold)[0]
+
+
+def partial_exit_days(inm, keep=1/3, hold=20):
+    """partial_exit plus the A2 day counter: k[i] is the day number inside the
+    staged-exit window (0 = exit day, hold = remainder sold), -1 outside it."""
+    inm = np.asarray(inm, bool)
+    out = np.zeros(len(inm))
+    days = np.full(len(inm), -1, dtype=int)
+    k = -1
+    for i in range(len(inm)):
+        if inm[i]:
+            out[i] = 1.0
+            k = -1
+        else:
+            if i > 0 and out[i - 1] == 1.0:
+                k = 0
+            elif k >= 0:
+                k += 1
+            out[i] = keep if 0 <= k < hold else 0.0
+            days[i] = k
+            if k >= hold:
+                k = -1
+    return out, days
+
+
+class StagedExitDualSignal(DualSignalAgreement):
+    """Dual-signal agreement (config C, or D with the trailing stop) with the
+    A2 staged exit on top: on an exit keep 1/3 for up to 20 trading days and
+    buy back to full if the signal re-enters inside that window.
+
+    Leaves the engine untouched: the strategy emits target_leverage = L * f
+    and in_market = target_leverage > 0. The pre-A2 column is kept as
+    base_in_market for live reporting."""
+
+    def __init__(self, *args, leverage=3.0, keep=1/3, hold=20, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.leverage = leverage
+        self.keep = keep
+        self.hold = hold
+        self.name += f" [A2 keep {keep:.2f}/{hold}d]"
+
+    def _add_indicator_logic(self, df):
+        df = super()._add_indicator_logic(df)
+        df['base_in_market'] = df['in_market'].copy()
+        f, days = partial_exit_days(df['in_market'].values, keep=self.keep, hold=self.hold)
+        df['a2_fraction'] = f
+        df['a2_day'] = days
+        df['target_leverage'] = self.leverage * f
+        df['in_market'] = df['target_leverage'] > 0
+        return df
+
+
 class DynamicLeverageTrend(BaseStrategy):
     """Single-signal 3-gear leverage: one index's SMA+ATR band maps to
     {3x above the upper band, `middle_gear` inside the band, 0x below the
