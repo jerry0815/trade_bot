@@ -1,12 +1,13 @@
 import requests
 import os
+from fractions import Fraction
 import pandas as pd
 import sys
 # Ensure Windows terminal doesn't crash when printing emojis
 if sys.stdout.encoding.lower() != 'utf-8':
     sys.stdout.reconfigure(encoding='utf-8')
 
-from backtest.strat_backtest import (SMATrendFollowing, DualSignalAgreement, _download_with_retry,
+from backtest.strat_backtest import (SMATrendFollowing, StagedExitDualSignal, _download_with_retry,
                                      get_current_defensive_rotation, get_cached_data)
 
 # DualSignalAgreement reads ^NDX/^GSPC (and ^VIX) through get_cached_data, which
@@ -33,6 +34,61 @@ def status_note(trend, stats):
     if trend == "BULLISH" and not invested_next:
         return " — above upper band, buy not confirmed yet (needs 2 closes in a row)"
     return ""
+
+
+def _frac_label(x):
+    """1/3 -> "1/3", 1.0 -> "100%"; keeps the report readable for any keep."""
+    if x >= 1.0 - 1e-9:
+        return "100%"
+    return str(Fraction(x).limit_denominator(12))
+
+
+def a2_action_text(stats, leveraged_ticker="TQQQ"):
+    """Headline for one account under the A2 staged exit: the trade (if any)
+    at the next open and the A2 day counter as of that open."""
+    keep, hold = stats["a2_keep"], stats["a2_hold"]
+    k = stats["a2_day_next"]
+    kept, sold = _frac_label(keep), _frac_label(1 - keep)
+    # After a trailing-stop exit, the stop's cooldown (60d) outlasts the A2
+    # window, so a re-entry inside it is impossible and the last 1/3 is
+    # always sold on day 20 — say that instead of "buy back if re-enters".
+    ts = stats.get("trailing_stop") or {}
+    cd = ts.get("cooldown_left")
+    stop_blocks = (ts.get("state") in ("triggered", "cooldown") and cd is not None
+                   and cd >= hold - 1 - max(k, 0))
+    window_tail = (f"stop cooldown blocks re-entry, remaining {kept} sold on day {hold}"
+                   if stop_blocks else "buy back to full if the signal re-enters")
+    return {
+        "full":    f"Hold 100% {leveraged_ticker}",
+        "entry":   f"Entry signal — BUY 100% {leveraged_ticker} at next open",
+        "exit":    f"Exit signal — SELL {sold} at next open, keep {kept} (A2 day 0/{hold})",
+        "window":  f"A2 day {k}/{hold} — holding {kept}; {window_tail}",
+        "rebuy":   "Signal re-entered — BUY back to full at next open (A2 ends)",
+        "final":   f"A2 day {hold}/{hold} — SELL the remaining {kept} at next open",
+        "cash":    "In cash",
+        # Only reachable with keep == 0 / a partial entry: not used by A2's
+        # defaults, but keep the report from crashing if the config changes.
+        "sell_all":      "Exit signal — SELL ALL at next open",
+        "partial_entry": f"BUY to {_frac_label(stats['a2_fraction_next'])} at next open",
+    }[stats["a2_state"]]
+
+
+def format_account_action(label, stats, leveraged_ticker="TQQQ", defensive="SHY / SGOV"):
+    """One RECOMMENDED ACTION entry: the A2 headline, the target exposure for
+    the next open, and the pre-A2 base signal it is derived from. Whatever is
+    not in the leveraged ticker (the sold part) goes to the defensive pick."""
+    tag = " 🔄 (trade at next open)" if stats["signal_changed"] else ""
+    f_next, f_today = stats["a2_fraction_next"], stats["a2_fraction_today"]
+    target = f"{_frac_label(f_next)} {leveraged_ticker}" if f_next > 1e-9 else "0% (cash)"
+    if f_next < 1.0 - 1e-9:
+        rest = "rest" if f_next > 1e-9 else "all"
+        target += f", {rest} in {defensive}"
+    today = _frac_label(f_today) if f_today > 1e-9 else "0%"
+    return (
+        f"• {label}: **{a2_action_text(stats, leveraged_ticker)}**{tag}\n"
+        f"  Target at next open: {target} (today: {today}) | "
+        f"Base signal: {stats['base_action']}"
+    )
 
 
 def generate_market_report(strategy, strategy_d, strategy_d_notax, monitor_ticker="QQQ", leveraged_ticker="TQQQ", sp500_ticker="SPY"):
@@ -66,9 +122,10 @@ def generate_market_report(strategy, strategy_d, strategy_d_notax, monitor_ticke
     # stop OFF vs 19.82% with it ON) — so a taxable account should skip it.
     stats_d_notax = strategy_d_notax.get_live_stats(sp500_ticker, leveraged_ticker, data=shared_data)
 
-    # A change is an account's recommended action for the next open differing
-    # from the position it held today (a fresh entry, or an exit including a
-    # stop-triggered one), so the alert fires the evening the trade is due.
+    # A change is an account's target exposure for the next open differing
+    # from what it held today: a fresh entry, an A2 exit (sell 2/3, including
+    # a stop-triggered one), a buy-back inside the window, or the day-20 sale
+    # of the last 1/3 — so the alert fires the evening any trade is due.
     changed = [name for name, st in (("tax-advantaged", stats_d), ("taxable", stats_d_notax))
                if st["signal_changed"]]
     if changed:
@@ -116,9 +173,6 @@ def generate_market_report(strategy, strategy_d, strategy_d_notax, monitor_ticke
         }[ts["state"]]
         return f"{header}\n{price_lines}• Status: {status}"
 
-    def changed_tag(stats):
-        return " 🔄 (new — trade at next open)" if stats["signal_changed"] else ""
-
     winner = def_rot['winner']
     display_winner = "SHY / SGOV" if winner == "SHY" else winner
     moms = def_rot['momentums']
@@ -146,8 +200,10 @@ def generate_market_report(strategy, strategy_d, strategy_d_notax, monitor_ticke
         f"{format_trailing_stop(ts)}\n"
         f"--------------------------\n"
         f"🚩 **RECOMMENDED ACTION**\n"
-        f"• Tax-advantaged account (IRA/401k/Roth) — dual-signal + trailing stop: **{stats_d['action']}**{changed_tag(stats_d)}\n"
-        f"• Taxable account — dual-signal, no trailing stop: **{stats_d_notax['action']}**{changed_tag(stats_d_notax)}\n"
+        f"{format_account_action('Tax-advantaged account (IRA/401k/Roth) — dual-signal + trailing stop + A2', stats_d, leveraged_ticker, display_winner)}\n"
+        f"{format_account_action('Taxable account — dual-signal + A2, no trailing stop', stats_d_notax, leveraged_ticker, display_winner)}\n"
+        f"  ⓘ A2 staged exit: on an exit sell 2/3 and keep 1/3 for up to 20 trading days; "
+        f"buy back to full if the signal re-enters, else sell the last 1/3 on day 20.\n"
         f"  ⓘ Taxable drops the stop: after tax its extra trades realize short-term gains and hurt returns (Table 8)."
     )
     
@@ -158,11 +214,13 @@ def run_bot():
     refresh_live_index_data()
 
     strat = SMATrendFollowing(sma_window=200, t2_confirmation=True)
-    strat_d = DualSignalAgreement(sma_window=200, atr_multiplier=2.5, t2_confirmation=False,
-                                  trailing_stop_pct=0.08, trailing_stop_cooldown_days=60)
-    # Taxable-account variant: same dual-signal agreement, no trailing stop
-    # (see the RECOMMENDED ACTION note in generate_market_report).
-    strat_d_notax = DualSignalAgreement(sma_window=200, atr_multiplier=2.5, t2_confirmation=False)
+    # Target portfolio: tax-advantaged = D + A2 (dual-signal + 8%/60d trailing
+    # stop + staged exit), taxable = C + A2 (same without the stop, see the
+    # RECOMMENDED ACTION note in generate_market_report).
+    a2 = dict(leverage=3.0, keep=1/3, hold=20)
+    strat_d = StagedExitDualSignal(sma_window=200, atr_multiplier=2.5, t2_confirmation=False,
+                                   trailing_stop_pct=0.08, trailing_stop_cooldown_days=60, **a2)
+    strat_d_notax = StagedExitDualSignal(sma_window=200, atr_multiplier=2.5, t2_confirmation=False, **a2)
     message = generate_market_report(strat, strat_d, strat_d_notax)
     
     # Send to Discord

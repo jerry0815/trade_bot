@@ -901,6 +901,73 @@ class StagedExitDualSignal(DualSignalAgreement):
         df['in_market'] = df['target_leverage'] > 0
         return df
 
+    def _a2_level(self, f):
+        """Buckets an exposure fraction into "full" / "partial" / "cash"
+        (exact float compares are fragile for keep=1/3)."""
+        if f >= 1.0 - 1e-9:
+            return "full"
+        if f <= 1e-9:
+            return "cash"
+        return "partial"
+
+    def get_live_stats(self, monitor_ticker="QQQ", leveraged_ticker="TQQQ", data=None):
+        stats = super().get_live_stats(monitor_ticker, leveraged_ticker, data=data)
+        # Base stats were derived from in_market, which for this class is
+        # target_leverage > 0: the 1/3 hold would read as "invested" and the
+        # 2/3 sale on the exit day as "no change". Re-derive the report fields
+        # from the A2 exposure fraction instead, and keep the pre-A2 signal
+        # (base_in_market, post-trailing-stop for D) under base_* keys.
+        f_today = float(self.df['a2_fraction'].iloc[-1])
+        f_next = float(self.df_next['a2_fraction'].iloc[-1])
+        k_today = int(self.df['a2_day'].iloc[-1])
+        k_next = int(self.df_next['a2_day'].iloc[-1])
+        lvl_today, lvl_next = self._a2_level(f_today), self._a2_level(f_next)
+
+        # What the next open does, from today's held fraction to the next one.
+        if lvl_next == lvl_today:
+            a2_state = {"full": "full", "partial": "window", "cash": "cash"}[lvl_next]
+        elif lvl_today == "full":
+            # keep > 0 always lands on "partial" (day 0); keep == 0 sells all.
+            a2_state = "exit" if lvl_next == "partial" else "sell_all"
+        elif lvl_today == "partial":
+            a2_state = "rebuy" if lvl_next == "full" else "final"
+        else:
+            a2_state = "entry" if lvl_next == "full" else "partial_entry"
+
+        base_today = bool(self.df['base_in_market'].iloc[-1])
+        base_next = bool(self.df_next['base_in_market'].iloc[-1])
+        # Duration of the base (pre-A2) signal: "how long has the signal been
+        # out" is the useful number, not how long the 1/3 has been held.
+        base_vals = self.df['base_in_market'].values
+        streak = 0
+        for v in reversed(base_vals):
+            if bool(v) == base_today:
+                streak += 1
+            else:
+                break
+        label = {"full": "invested", "partial": "partial", "cash": "in cash"}
+        stats.update({
+            "action": {"full": "BUY/HOLD", "partial": "PARTIAL", "cash": "SELL/CASH"}[lvl_next],
+            "position": label[lvl_today],
+            # A trade happens at the next open whenever the fraction changes
+            # (sell 2/3, buy back, sell the last 1/3, fresh entry).
+            "signal_changed": lvl_next != lvl_today,
+            "days_in_current_state": int(streak),
+            "state_since": self.df.index[-streak].strftime("%Y-%m-%d"),
+            "a2_state": a2_state,
+            "a2_fraction_today": f_today,
+            "a2_fraction_next": f_next,
+            "a2_day_today": k_today,
+            "a2_day_next": k_next,
+            "a2_keep": self.keep,
+            "a2_hold": self.hold,
+            "target_leverage_next": float(self.df_next['target_leverage'].iloc[-1]),
+            "base_action": "BUY/HOLD" if base_next else "SELL/CASH",
+            "base_position": "invested" if base_today else "in cash",
+            "base_signal_changed": base_next != base_today,
+        })
+        return stats
+
 
 class DynamicLeverageTrend(BaseStrategy):
     """Single-signal 3-gear leverage: one index's SMA+ATR band maps to
