@@ -4,6 +4,24 @@ All notable changes to this project are documented here.
 
 ---
 
+## [2026-12-06] — Research: A2 staged-exit analysis
+
+- **Added** `backtest/staged_exit_analysis.py` (+ `backtest/staged_exit_analysis_output.md`):
+  C / C+A2 / D / D+A2 plus variants (A1 keep-1/2, keep×hold grid, B-class price-confirmed
+  remainder, day-20-neutral N1–N3, staged entry) on YTD 2026, 10-yr rolling (368 windows),
+  Sharpe 1990–now and trades/yr counted from every exposure change. Includes a lot-level
+  (FIFO) tax re-simulation to bound the engine's untaxed-partial-sale bias. No engine changes.
+- **Finding** (data through 2026-12-04): A2 lifts 10-yr avg C 26.27% → 27.24% after-tax and
+  D 26.48% → 28.62% pre-tax; Sharpe C 0.67 → 0.69, D 0.64 → 0.67. Recommendation: taxable =
+  C + A2, 401k = D + A2. Engine tax bias for A2 ≈ +0.1pp/yr (buy-backs are rare).
+- **Bot**: daily report now runs taxable = C + A2 and 401k/IRA = D + A2 (`StagedExitDualSignal`),
+  showing each account's A2 state for the next open (sell 2/3, hold 1/3 day k/20, buy back,
+  sell the last 1/3 on day 20).
+- **Docs**: `docs/staged-exit-analysis-2026-12.md` (Traditional Chinese); README strategy-docs row.
+- **Data** refreshed to 2026-12-04.
+
+---
+
 ## [2026-08-19] — Feat: proxy-extended defensive-rotation backtest (finding downgraded)
 
 Wires the defensive rotation into a longer backtest using validated proxies — which
