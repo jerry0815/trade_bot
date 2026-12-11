@@ -4,6 +4,22 @@ All notable changes to this project are documented here.
 
 ---
 
+## [2026-12-11] — Fix: defensive rotation
+
+- **Bug**: momentum and the backtest used price-only `Close` (no distributions). Now 126-day
+  total-return momentum on Adj Close; backtest cash = SGOV ← BIL ← ^IRX (was SGOV ← VFISX Close).
+  Momentum window is exactly `MOMENTUM_LOOKBACK` = 126 days (old `iloc[-126]` was 125).
+- **Rules**: absolute floor (winner must beat SGOV's 126-day total return, else hold SGOV) and
+  monthly rebalance (`select_defensive(..., rebalance="monthly")`). Failed downloads are excluded.
+- **Result** (data through 2026-12-10, config D): rotation vs hold SGOV +3.8pp CAGR / +1.5 MaxDD /
+  +0.08 Sharpe (3-asset, 2000–) and +5.3pp / +3.0 / +0.10 (4-asset, 2007–). Winner changes/yr
+  12.7 → 3.3 (3-asset) and 17.0 → 2.9 (4-asset); actual trades ~5 → ~1 a year. The
+  "SGOV ≈ flat 4.5% cash" claim was wrong (realized cash ≈ 1.5–1.8%/yr on out-of-market days).
+- **Bot**: per-account defensive advice — taxable holds SGOV, 401k/IRA uses the rotation; the
+  "SHY / SGOV" label is gone. `show_recent_signals.py` uses the shared rule and bot params.
+
+---
+
 ## [2026-12-06] — Research: A2 staged-exit analysis
 
 - **Added** `backtest/staged_exit_analysis.py` (+ `backtest/staged_exit_analysis_output.md`):
