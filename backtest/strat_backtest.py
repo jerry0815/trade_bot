@@ -4,6 +4,7 @@ from pathlib import Path
 import yfinance as yf
 import pandas as pd
 import numpy as np
+from pandas.tseries.holiday import USFederalHolidayCalendar
 from concurrent.futures import ThreadPoolExecutor
 
 # On-disk cache of raw yfinance history, so backtests don't re-download every
@@ -153,6 +154,7 @@ CASH_TICKER = "SGOV"
 # dividend-adjusted prices (Adj Close): bond/T-bill ETFs pay most of their
 # return as distributions, so a price-only series reads ~0% for SGOV.
 MOMENTUM_LOOKBACK = 126
+_NEXT_TRADING_DAY = pd.offsets.CustomBusinessDay(calendar=USFederalHolidayCalendar())
 
 
 def defensive_momentum(px, lookback=MOMENTUM_LOOKBACK):
@@ -177,12 +179,17 @@ def select_defensive(px, cash_px=None, lookback=MOMENTUM_LOOKBACK, abs_threshold
     excluded that day. Returns a Series of tickers (cash_label for cash).
     """
     mom = defensive_momentum(px, lookback)
-    cash_mom = (defensive_momentum(cash_px.rename(cash_label), lookback)
+    cash_mom = (defensive_momentum(cash_px.rename(cash_label), lookback).reindex(px.index)
                 if cash_px is not None else pd.Series(np.nan, index=px.index, name=cash_label))
     cash_mom = cash_mom.reindex(px.index)
     if rebalance == "monthly":
         month = px.index.to_period("M")
-        decision_day = np.append(month[1:] != month[:-1], True)
+        # The last row is today's close in the live report, so it is a
+        # month-end decision only if the next trading day is in a new month
+        # (federal-holiday calendar approximates NYSE closures, e.g. a
+        # Memorial Day May 31 makes May 28 the decision day).
+        nxt = px.index[-1] + _NEXT_TRADING_DAY
+        decision_day = np.append(month[1:] != month[:-1], nxt.month != px.index[-1].month)
     elif rebalance == "daily":
         decision_day = np.ones(len(px), dtype=bool)
     else:
@@ -247,7 +254,9 @@ def get_current_defensive_rotation(data, assets=DEFENSIVE_ASSETS, cash_ticker=CA
     excluded += [t for t in px.columns if t not in moms]
     cash_mom = None
     if cash_px is not None:
-        cm = defensive_momentum(cash_px.reindex(px.index)).iloc[-1]
+        # Same construction as select_defensive's floor: momentum on SGOV's
+        # own dates, then aligned to the asset calendar.
+        cm = defensive_momentum(cash_px).reindex(px.index).iloc[-1]
         cash_mom = None if np.isnan(cm) else float(cm)
     return {"momentums": moms, "cash_momentum": cash_mom,
             "winner": holding.iloc[-1], "excluded": excluded}

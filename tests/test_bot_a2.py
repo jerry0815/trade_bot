@@ -17,24 +17,38 @@ from backtest.strat_backtest import StagedExitDualSignal
 K = 1 / 3
 UPTREND = list(100 + np.arange(300) * 0.1)   # ends ~129.9, SMA ~119.9: bullish
 CRASH = 80.0                                 # far below the lower band: bearish
-REPORT_TICKERS = ("QQQ", "TQQQ", "SPY", "^VIX", "KMLM", "TLT", "GLD", "SHY")
+REPORT_TICKERS = ("QQQ", "TQQQ", "SPY", "^VIX", "KMLM", "TLT", "GLD", "SHY", "SGOV")
 
 
-def _bars(closes, idx):
+def _bars(closes, idx, adj=None):
     c = np.asarray(closes, dtype=float)
+    a = c if adj is None else np.asarray(adj, dtype=float)
     return pd.DataFrame({"Open": c, "High": c + 0.5, "Low": c - 0.5, "Close": c,
-                         "Adj Close": c, "Volume": 1.0}, index=idx)
+                         "Adj Close": a, "Volume": 1.0}, index=idx)
 
 
-def _install(monkeypatch, closes):
+def _install(monkeypatch, closes, defensive=None):
     """Same closes for ^NDX and ^GSPC (both signals agree); flat VIX. Returns
-    the MultiIndex frame a yfinance multi-ticker download would give."""
+    the MultiIndex frame a yfinance multi-ticker download would give.
+    defensive: {ticker: None (missing from the download) | adj closes |
+    (close, adj close)} overriding the defensive assets / SGOV, which
+    otherwise copy the index closes."""
     idx = pd.bdate_range("2025-01-01", periods=len(closes), name="Date")
     vix = _bars([15.0] * len(closes), idx)
     monkeypatch.setattr(sb, "DATA_CACHE", {"^NDX": _bars(closes, idx),
                                            "^GSPC": _bars(closes, idx), "^VIX": vix})
     monkeypatch.setattr(sb, "SIGNAL_CACHE", {})
-    frames = {t: (vix if t == "^VIX" else _bars(closes, idx)) for t in REPORT_TICKERS}
+    defensive = defensive or {}
+    frames = {}
+    for t in REPORT_TICKERS:
+        if t == "^VIX":
+            frames[t] = vix
+        elif t not in defensive:
+            frames[t] = _bars(closes, idx)
+        elif defensive[t] is not None:
+            spec = defensive[t]
+            close, adj = spec if isinstance(spec, tuple) else (spec, spec)
+            frames[t] = _bars(close, idx, adj)
     df = pd.concat(frames, axis=1).swaplevel(axis=1)
     df.columns.names = ["Price", "Ticker"]
     return df
@@ -51,8 +65,8 @@ def _stats(monkeypatch, closes, stop=False):
     return _strat(stop).get_live_stats("SPY", "TQQQ", data=data)
 
 
-def _report(monkeypatch, closes):
-    data = _install(monkeypatch, closes)
+def _report(monkeypatch, closes, defensive=None):
+    data = _install(monkeypatch, closes, defensive)
     monkeypatch.setattr(bot, "_download_with_retry", lambda *a, **k: data)
     return bot.generate_market_report(bot.SMATrendFollowing(sma_window=200, t2_confirmation=True),
                                       _strat(stop=True), _strat(stop=False))

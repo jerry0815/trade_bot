@@ -7,8 +7,22 @@ import sys
 if sys.stdout.encoding.lower() != 'utf-8':
     sys.stdout.reconfigure(encoding='utf-8')
 
-from backtest.strat_backtest import (SMATrendFollowing, StagedExitDualSignal, _download_with_retry,
+from backtest.strat_backtest import (CASH_TICKER, DEFENSIVE_ASSETS, MOMENTUM_LOOKBACK,
+                                     SMATrendFollowing, StagedExitDualSignal, _download_with_retry,
                                      get_current_defensive_rotation, get_cached_data)
+
+# Live defensive-rotation turnover policy (tax-advantaged account only),
+# passed as **ROTATION_POLICY to the shared rule (select_defensive /
+# get_current_defensive_rotation). Single source of truth for the bot and
+# show_recent_signals.py.
+ROTATION_POLICY = dict(abs_threshold=True, rebalance="monthly", hysteresis=0.0)
+
+# The taxable account parks whatever is out of TQQQ in T-bills and never
+# rotates: rotating realizes short-term gains, and GLD is taxed at the
+# collectibles rate.
+TAXABLE_DEFENSIVE = CASH_TICKER
+TAXABLE_DEFENSIVE_NOTE = (f"{TAXABLE_DEFENSIVE} always — no rotation in a taxable account "
+                          f"(switching realizes short-term gains; GLD is taxed as a collectible)")
 
 # DualSignalAgreement reads ^NDX/^GSPC (and ^VIX) through get_cached_data, which
 # prefers the committed data/*.csv snapshot. That snapshot is frozen at the date
@@ -58,10 +72,13 @@ def a2_action_text(stats, leveraged_ticker="TQQQ"):
     }[stats["a2_state"]]
 
 
-def format_account_action(label, stats, leveraged_ticker="TQQQ", defensive="SHY / SGOV"):
+def format_account_action(label, stats, leveraged_ticker="TQQQ", defensive=CASH_TICKER,
+                          defensive_note=None):
     """One RECOMMENDED ACTION entry: the A2 headline, the target exposure for
     the next open, and the pre-A2 base signal it is derived from. Whatever is
-    not in the leveraged ticker (the sold part) goes to the defensive pick."""
+    not in the leveraged ticker (the sold part) goes to this account's
+    defensive holding; defensive_note (why that holding) is printed whenever
+    part of the account is out of the leveraged ticker."""
     tag = " 🔄 (trade at next open)" if stats["signal_changed"] else ""
     f_next, f_today = stats["a2_fraction_next"], stats["a2_fraction_today"]
     target = f"{_frac_label(f_next)} {leveraged_ticker}" if f_next > 1e-9 else "0% (cash)"
@@ -69,12 +86,64 @@ def format_account_action(label, stats, leveraged_ticker="TQQQ", defensive="SHY 
         rest = "rest" if f_next > 1e-9 else "all"
         target += f", {rest} in {defensive}"
     today = _frac_label(f_today) if f_today > 1e-9 else "0%"
+    note = (f"\n  Defensive holding: {defensive_note}"
+            if defensive_note and f_next < 1.0 - 1e-9 else "")
     return (
         f"• {label}: **{a2_action_text(stats, leveraged_ticker)}**{tag}\n"
         f"  Target at next open: {target} (today: {today}) | "
-        f"Base signal: {stats['base_action']}\n"
+        f"Base signal: {stats['base_action']}{note}\n"
         f"  {signal_duration_text(stats)}"
     )
+
+
+def _pct(x):
+    return "n/a (no data)" if x is None else f"{x*100:+.2f}%"
+
+
+def rotation_policy_text(policy=None):
+    """Short description of the turnover policy, e.g. "monthly rebalance"."""
+    policy = ROTATION_POLICY if policy is None else policy
+    parts = [{"daily": "daily re-pick", "monthly": "monthly rebalance"}[policy.get("rebalance", "daily")]]
+    if policy.get("hysteresis", 0.0) > 0:
+        parts.append(f"switch only on a {policy['hysteresis']*100:g}pp lead")
+    if not policy.get("abs_threshold", True):
+        parts.append("no cash floor")
+    return ", ".join(parts)
+
+
+def rotation_holding_note(rot, cash_ticker=CASH_TICKER):
+    """Tax-advantaged account's defensive holding and why, from the
+    get_current_defensive_rotation result."""
+    moms, cash_mom, winner = rot["momentums"], rot["cash_momentum"], rot["winner"]
+    top = max(moms, key=moms.get) if moms else None
+    if winner == cash_ticker:
+        if top is None:
+            return f"{cash_ticker} — no defensive asset data"
+        if cash_mom is not None and moms[top] <= cash_mom:
+            return f"{cash_ticker} — nothing beat cash"
+        return (f"{cash_ticker} — kept until the switching rule is met "
+                f"({rotation_policy_text()}; top today: {top})")
+    if top is not None and winner != top:
+        return (f"{winner} — rotation holding, kept until the switching rule is met "
+                f"({rotation_policy_text()}; top today: {top})")
+    return f"{winner} — rotation winner (best {MOMENTUM_LOOKBACK}d total return, beats {cash_ticker})"
+
+
+def format_defensive_section(rot, assets=DEFENSIVE_ASSETS, cash_ticker=CASH_TICKER):
+    """ASSET ALLOCATION lines for the defensive side: the rotation's
+    momentums (adjusted total return), the cash floor, the 401k winner and
+    the taxable account's fixed holding."""
+    moms = rot["momentums"]
+    lines = [f"• Defensive rotation (tax-advantaged account only) — "
+             f"{MOMENTUM_LOOKBACK}-day total return, adjusted, {rotation_policy_text()}:"]
+    width = max(len(t) for t in (*assets, cash_ticker)) + 1
+    for t in assets:
+        lines.append(f"  - {t + ':':<{width}} {_pct(moms.get(t))}")
+    floor = "cash floor" if rot["cash_momentum"] is not None else "cash floor not applied"
+    lines.append(f"  - {cash_ticker + ':':<{width}} {_pct(rot['cash_momentum'])} ({floor})")
+    lines.append(f"  → Tax-advantaged holds: **{rotation_holding_note(rot, cash_ticker)}**")
+    lines.append(f"• Taxable account holds: **{TAXABLE_DEFENSIVE_NOTE}**")
+    return "\n".join(lines)
 
 
 def signal_duration_text(stats):
@@ -95,7 +164,10 @@ def generate_market_report(strategy, strategy_d, strategy_d_notax, monitor_ticke
     """
 
     # Single download covering all tickers needed by both strategy calls.
-    all_tickers = f"{monitor_ticker} {leveraged_ticker} {sp500_ticker} ^VIX KMLM TLT GLD SHY"
+    # The defensive assets and SGOV (the rotation's cash floor) only feed the
+    # rotation, which reads their Adj Close; every other price field uses Close.
+    all_tickers = " ".join([monitor_ticker, leveraged_ticker, sp500_ticker, "^VIX",
+                            *DEFENSIVE_ASSETS, CASH_TICKER])
     shared_data = _download_with_retry(all_tickers)
 
     # Get the stats dictionary from the strategy for both indices
@@ -103,7 +175,7 @@ def generate_market_report(strategy, strategy_d, strategy_d_notax, monitor_ticke
     stats_sp500 = strategy.get_live_stats(sp500_ticker, sp500_ticker,       data=shared_data)
     
     # Get defensive rotation status
-    def_rot = get_current_defensive_rotation(shared_data)
+    def_rot = get_current_defensive_rotation(shared_data, **ROTATION_POLICY)
 
     # D's combined verdict (dual-signal agreement + ^GSPC trailing stop).
     # Signals computed on ^NDX/^GSPC internally; monitor ticker only supplies
@@ -170,16 +242,7 @@ def generate_market_report(strategy, strategy_d, strategy_d_notax, monitor_ticke
         return f"{header}\n{price_lines}• Status: {status}"
 
     winner = def_rot['winner']
-    display_winner = "SHY / SGOV" if winner == "SHY" else winner
-    moms = def_rot['momentums']
-    
-    def_msg = (
-        f"• Defensive (Dynamic Rotation): Hold **{display_winner}** during Sell signals\n"
-        f"  - KMLM: {moms.get('KMLM', 0.0)*100:+.2f}%\n"
-        f"  - TLT:  {moms.get('TLT', 0.0)*100:+.2f}%\n"
-        f"  - GLD:  {moms.get('GLD', 0.0)*100:+.2f}%\n"
-        f"  - SHY / SGOV:  {moms.get('SHY', 0.0)*100:+.2f}%"
-    )
+    def_msg = format_defensive_section(def_rot)
 
     message = (
         f"📅 **Market Monitor Report ({date_str})**\n"
@@ -196,8 +259,8 @@ def generate_market_report(strategy, strategy_d, strategy_d_notax, monitor_ticke
         f"{format_trailing_stop(ts)}\n"
         f"--------------------------\n"
         f"🚩 **RECOMMENDED ACTION**\n"
-        f"{format_account_action('Tax-advantaged account (IRA/401k/Roth) — dual-signal + trailing stop + A2', stats_d, leveraged_ticker, display_winner)}\n"
-        f"{format_account_action('Taxable account — dual-signal + A2, no trailing stop', stats_d_notax, leveraged_ticker, display_winner)}\n"
+        f"{format_account_action('Tax-advantaged account (IRA/401k/Roth) — dual-signal + trailing stop + A2', stats_d, leveraged_ticker, winner, rotation_holding_note(def_rot))}\n"
+        f"{format_account_action('Taxable account — dual-signal + A2, no trailing stop', stats_d_notax, leveraged_ticker, TAXABLE_DEFENSIVE, TAXABLE_DEFENSIVE_NOTE)}\n"
         f"  ⓘ A2 staged exit: on an exit sell 2/3 and keep 1/3 for up to 20 trading days; "
         f"buy back to full if the signal re-enters, else sell the last 1/3 on day 20.\n"
         f"  ⓘ Taxable drops the stop: after tax its extra trades realize short-term gains and hurt returns (Table 8)."
@@ -205,18 +268,27 @@ def generate_market_report(strategy, strategy_d, strategy_d_notax, monitor_ticke
     
     return message
 
+# Account strategies. Tax-advantaged = D + A2 (dual-signal + 8%/60d trailing
+# stop + staged exit), taxable = C + A2 (same without the stop, see the
+# RECOMMENDED ACTION note in generate_market_report).
+A2_PARAMS = dict(leverage=3.0, keep=1/3, hold=20)
+SIGNAL_PARAMS = dict(sma_window=200, atr_multiplier=2.5, t2_confirmation=False)
+TRAILING_STOP_PARAMS = dict(trailing_stop_pct=0.08, trailing_stop_cooldown_days=60)
+
+
+def make_account_strategy(trailing_stop):
+    """D + A2 (trailing_stop=True, tax-advantaged) or C + A2 (taxable)."""
+    stop = TRAILING_STOP_PARAMS if trailing_stop else {}
+    return StagedExitDualSignal(**SIGNAL_PARAMS, **stop, **A2_PARAMS)
+
+
 def run_bot():
     webhook_url = os.environ.get("DISCORD_WEBHOOK")
     refresh_live_index_data()
 
     strat = SMATrendFollowing(sma_window=200, t2_confirmation=True)
-    # Target portfolio: tax-advantaged = D + A2 (dual-signal + 8%/60d trailing
-    # stop + staged exit), taxable = C + A2 (same without the stop, see the
-    # RECOMMENDED ACTION note in generate_market_report).
-    a2 = dict(leverage=3.0, keep=1/3, hold=20)
-    strat_d = StagedExitDualSignal(sma_window=200, atr_multiplier=2.5, t2_confirmation=False,
-                                   trailing_stop_pct=0.08, trailing_stop_cooldown_days=60, **a2)
-    strat_d_notax = StagedExitDualSignal(sma_window=200, atr_multiplier=2.5, t2_confirmation=False, **a2)
+    strat_d = make_account_strategy(trailing_stop=True)
+    strat_d_notax = make_account_strategy(trailing_stop=False)
     message = generate_market_report(strat, strat_d, strat_d_notax)
     
     # Send to Discord

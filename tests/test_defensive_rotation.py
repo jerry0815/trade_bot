@@ -87,3 +87,29 @@ def test_live_wrapper_uses_adj_close_and_excludes_missing():
     assert out["winner"] == "TLT"
     assert out["momentums"]["TLT"] > 0 and out["cash_momentum"] > 0
     assert set(out["excluded"]) == {"KMLM", "SHY"}
+
+
+def test_monthly_live_last_row_is_not_a_decision_mid_month():
+    # The first 126 rows warm up; a later mid-month leader change must not be
+    # picked up on the last row unless that row is the month's last trading day.
+    idx = pd.bdate_range("2021-01-04", "2021-09-15")
+    n = len(idx)
+    a = pd.Series(np.linspace(100, 140, n), index=idx)
+    b = a.copy()
+    b.iloc[-3:] = b.iloc[-3:] * 1.5                     # B jumps ahead on Sep 13-15
+    h = select_defensive(pd.DataFrame({"A": a, "B": b}), None,
+                         abs_threshold=False, rebalance="monthly")
+    assert h.iloc[-1] == "A"                            # Sep 15 is not month-end
+    h2 = select_defensive(pd.DataFrame({"A": a, "B": b}).loc[:"2021-08-31"], None,
+                          abs_threshold=False, rebalance="monthly")
+    assert h2.index[-1] == pd.Timestamp("2021-08-31")
+
+
+def test_monthly_last_row_on_month_end_decides():
+    idx = pd.bdate_range("2021-01-04", "2021-09-30")
+    a = pd.Series(np.linspace(100, 140, len(idx)), index=idx)
+    b = a.copy()
+    b.iloc[-3:] = b.iloc[-3:] * 1.5
+    h = select_defensive(pd.DataFrame({"A": a, "B": b}), None,
+                         abs_threshold=False, rebalance="monthly")
+    assert h.iloc[-1] == "B"                            # Sep 30 is the last trading day
