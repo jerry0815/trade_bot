@@ -145,39 +145,112 @@ def get_cached_signals(ticker="^NDX", sma_window=200):
 
     return SIGNAL_CACHE[cache_key].copy()
 
-def get_current_defensive_rotation(data):
+DEFENSIVE_ASSETS = ("KMLM", "TLT", "GLD", "SHY")
+# The cash floor for the absolute-momentum test and the fallback holding.
+CASH_TICKER = "SGOV"
+# Momentum = total return over the last MOMENTUM_LOOKBACK trading days,
+# p[t] / p[t - MOMENTUM_LOOKBACK] - 1 (126 ~ 6 months). Must be computed on
+# dividend-adjusted prices (Adj Close): bond/T-bill ETFs pay most of their
+# return as distributions, so a price-only series reads ~0% for SGOV.
+MOMENTUM_LOOKBACK = 126
+
+
+def defensive_momentum(px, lookback=MOMENTUM_LOOKBACK):
+    """Trailing total-return momentum per column; NaN until a column has
+    lookback + 1 prices (missing data never turns into a 0% that can win)."""
+    return px / px.shift(lookback) - 1
+
+
+def select_defensive(px, cash_px=None, lookback=MOMENTUM_LOOKBACK, abs_threshold=True,
+                     rebalance="daily", hysteresis=0.0, cash_label=CASH_TICKER):
+    """Defensive-rotation holding decided on each day's close (hold from the
+    next open). Pure function shared by the live report and the backtests.
+
+    px:            adjusted prices of the candidate assets (columns).
+    cash_px:       adjusted prices of the cash floor (SGOV/BIL proxy) or None.
+    abs_threshold: hold cash unless the best asset's momentum beats cash's.
+    rebalance:     "daily" re-picks every day; "monthly" only on the last
+                   trading day of each month (the holding carries otherwise).
+    hysteresis:    switch only if the new pick's momentum leads the current
+                   holding's by at least this much (e.g. 0.02 = 2pp).
+    Assets with no momentum on a day (missing / too short history) are
+    excluded that day. Returns a Series of tickers (cash_label for cash).
     """
-    Calculates the live 126-day momentum for KMLM, TLT, GLD, and SHY.
-    Returns a dictionary of the momentums and the current winner.
-    `data` should be a MultiIndex DataFrame from yfinance containing these tickers.
-    """
-    tickers = ["KMLM", "TLT", "GLD", "SHY"]
-    momentums = {}
-    
-    for t in tickers:
-        if isinstance(data.columns, pd.MultiIndex):
-            # Try to get the close price for this ticker
-            if t in data.columns.get_level_values(1):
-                close_series = data.xs(t, axis=1, level=1)['Close'].dropna()
-                if len(close_series) >= 126:
-                    mom = (close_series.iloc[-1] / close_series.iloc[-126]) - 1
-                    momentums[t] = float(mom)
-                else:
-                    momentums[t] = 0.0
+    mom = defensive_momentum(px, lookback)
+    cash_mom = (defensive_momentum(cash_px.rename(cash_label), lookback)
+                if cash_px is not None else pd.Series(np.nan, index=px.index, name=cash_label))
+    cash_mom = cash_mom.reindex(px.index)
+    if rebalance == "monthly":
+        month = px.index.to_period("M")
+        decision_day = np.append(month[1:] != month[:-1], True)
+    elif rebalance == "daily":
+        decision_day = np.ones(len(px), dtype=bool)
+    else:
+        raise ValueError(f"rebalance must be 'daily' or 'monthly', not {rebalance!r}")
+
+    m = mom.to_numpy(dtype=float)
+    c = cash_mom.to_numpy(dtype=float)
+    cols = list(px.columns)
+    out = np.empty(len(px), dtype=object)
+    current = cash_label
+    for i in range(len(px)):
+        if decision_day[i]:
+            row = m[i]
+            valid = ~np.isnan(row)
+            if valid.any():
+                j = int(np.nanargmax(np.where(valid, row, -np.inf)))
+                pick, pick_mom = cols[j], row[j]
+                if abs_threshold and not np.isnan(c[i]) and pick_mom <= c[i]:
+                    pick, pick_mom = cash_label, c[i]
             else:
-                momentums[t] = 0.0
-        else:
-            momentums[t] = 0.0
-            
-    # Determine winner
-    winner = "SHY"
-    if momentums:
-        winner = max(momentums, key=momentums.get)
-        
-    return {
-        "momentums": momentums,
-        "winner": winner
-    }
+                pick, pick_mom = cash_label, c[i]
+            if pick != current:
+                # Hysteresis compares against the current holding only while
+                # it is still a contender: cash counts only under the absolute
+                # threshold, and an unknown momentum (its data ended) never
+                # blocks the switch.
+                if current == cash_label:
+                    cur_mom = c[i] if abs_threshold else np.nan
+                else:
+                    cur_mom = m[i][cols.index(current)] if current in cols else np.nan
+                if (hysteresis <= 0 or np.isnan(cur_mom) or np.isnan(pick_mom)
+                        or pick_mom - cur_mom >= hysteresis):
+                    current = pick
+        out[i] = current
+    return pd.Series(out, index=px.index, name="defensive")
+
+
+def get_current_defensive_rotation(data, assets=DEFENSIVE_ASSETS, cash_ticker=CASH_TICKER,
+                                   **policy):
+    """Live defensive pick from a yfinance multi-ticker download (MultiIndex
+    columns, auto_adjust=False). Uses Adj Close; tickers missing from the
+    download (or empty) are excluded rather than given 0% momentum.
+    Returns {"momentums", "cash_momentum", "winner", "excluded"}; winner is
+    the holding from the next open (cash_ticker when nothing beats cash)."""
+    def adj(t):
+        if not isinstance(data.columns, pd.MultiIndex) or t not in data.columns.get_level_values(1):
+            return None
+        frame = data.xs(t, axis=1, level=1)
+        col = "Adj Close" if "Adj Close" in frame.columns else "Close"
+        s = frame[col].dropna()
+        return s if len(s) else None
+
+    series = {t: adj(t) for t in assets}
+    excluded = [t for t, s in series.items() if s is None]
+    px = pd.DataFrame({t: s for t, s in series.items() if s is not None})
+    cash_px = adj(cash_ticker)
+    if px.empty:
+        return {"momentums": {}, "cash_momentum": None, "winner": cash_ticker, "excluded": excluded}
+    holding = select_defensive(px, cash_px, cash_label=cash_ticker, **policy)
+    last = defensive_momentum(px).iloc[-1]
+    moms = {t: float(v) for t, v in last.items() if not np.isnan(v)}
+    excluded += [t for t in px.columns if t not in moms]
+    cash_mom = None
+    if cash_px is not None:
+        cm = defensive_momentum(cash_px.reindex(px.index)).iloc[-1]
+        cash_mom = None if np.isnan(cm) else float(cm)
+    return {"momentums": moms, "cash_momentum": cash_mom,
+            "winner": holding.iloc[-1], "excluded": excluded}
 
 def cache_clear():
     """
