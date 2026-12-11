@@ -1,0 +1,30 @@
+name: TEMP rotation backtest
+on:
+  push:
+    branches: [fix/defensive-rotation]
+    paths: ['.github/workflows/tmp_rotation_backtest.yaml']
+jobs:
+  bt:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v4
+        with:
+          python-version: '3.12'
+      - run: pip install -r requirements.txt scipy
+      - name: SGOV Close vs Adj Close
+        run: |
+          python - <<'PY'
+          import yfinance as yf
+          d = yf.download("SGOV", start="2024-12-01", end="2025-12-31", auto_adjust=False, progress=False)
+          d.columns = d.columns.get_level_values(0)
+          a = d.loc["2024-12-10":"2025-12-10"]
+          print("SGOV_CHECK", a.index[0].date(), a.index[-1].date(),
+                "Close %.2f%%" % (100*(a.Close.iloc[-1]/a.Close.iloc[0]-1)),
+                "AdjClose %.2f%%" % (100*(a["Adj Close"].iloc[-1]/a["Adj Close"].iloc[0]-1)))
+          PY
+      - run: python -m backtest.defensive_rotation_backtest --write
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rotation-output
+          path: backtest/defensive_rotation_backtest_output.md
