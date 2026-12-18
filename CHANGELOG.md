@@ -4,6 +4,18 @@ All notable changes to this project are documented here.
 
 ---
 
+## [2026-12-18] — Research: Sharpe-improvement screen
+
+- **Added** `backtest/sharpe_improvement_screen.py` (+ `_output.md`) and data snapshots
+  `data/VUSTX.csv`, `data/GC=F.csv`, `data/BAA10Y.csv`. Screens signal tweaks (VIX gate/gear,
+  lookback ensembles, Baa-10y credit filter, stop sensitivity) and bond/gold diversification
+  against production D, 1990–2026 + 10-yr rolling. No engine or bot changes.
+- **Finding**: no signal tweak beats D (Sharpe 0.58–0.64 vs 0.64); the 8%/60d stop is a sharp
+  optimum (6% or 10% materially worse). Momentum-gated long Treasuries while out + a 20% 2×
+  Treasury slice: CAGR 22.2%, Sharpe 0.64 → 0.70 (10-yr avg 0.72 → 0.80), MaxDD −65% → −55%,
+  2022 −34% → −23%. Un-gated bonds make 2022 worse (−51%).
+- **Docs**: `docs/sharpe-improvement-research-2026-12.md`; README strategy-docs row.
+
 ## [2026-12-06] — Research: A2 staged-exit analysis
 
 - **Added** `backtest/staged_exit_analysis.py` (+ `backtest/staged_exit_analysis_output.md`):
