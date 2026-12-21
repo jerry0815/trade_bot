@@ -43,17 +43,20 @@ def test_writes_exactly_the_envelopes(exported):
 def test_tradebot_key_values(exported):
     d = _load(exported, "tradebot")["data"]
     assert set(d) >= {"source", "headline", "table1_3x", "smaVsEma", "signalSource",
-                      "crash", "tenYear", "negative", "oos"}
+                      "crash", "tenYear", "qqq1x", "stagedExit", "negative", "oos"}
     head = {r["config"]: r for r in d["headline"]["rows"]}
     rec = head["雙訊號 + 移動停損（免稅帳戶，推薦）"]
     assert (rec["avg"], rec["dd"], rec["trades"]) == (24.59, -64.78, 18)
-    assert d["headline"]["singlePath"] == {"cagr": 29, "maxdd": -61, "sharpe": 0.67, "calmar": 0.47}
+    assert d["headline"]["singlePath"] == {"cagr": 22, "maxdd": -65, "sharpe": 0.64, "calmar": 0.33}
     assert d["smaVsEma"]["sma"]["avg"] == [13.89, 20.57, 23.33]
     best = [r["setup"] for r in d["signalSource"]["rows"] if r.get("best")]
     assert best == ["雙訊號一致", "雙訊號 + 移動停損 8%/60d"]
     assert d["crash"]["series"][0]["values"][1] == -99.95
     ten_d = next(r for r in d["tenYear"]["rows"] if r["cfg"] == "D")
     assert (ten_d["avg"], ten_d["sharpe"], ten_d["dd"]) == (26.5, 0.72, -64.8)
+    assert d["qqq1x"]["dual"]["avg"] == 14.69 and d["qqq1x"]["bh"]["dd"] == -82.99
+    a2_d = next(r for r in d["stagedExit"]["rows"] if r["cfg"] == "D+A2")
+    assert (a2_d["cagr10Pre"], a2_d["sharpe"], a2_d["best"]) == (28.62, 0.67, True)
     assert d["oos"]["oosRank"] == 30 and d["oos"]["variants"] == 44
     assert d["oos"]["median"] == 30.0 and d["oos"]["min"] == 15.70
 

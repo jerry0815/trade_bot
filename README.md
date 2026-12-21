@@ -1,15 +1,15 @@
 # TQQQ-Trend-Follower-Bot
 
 ### **Project Overview**
-This project is an automated trading monitor system designed for long-term investors tracking 3x leveraged ETFs like TQQQ. It layers a **200-Day SMA + ATR trend signal**, **dual-signal agreement** (the NASDAQ-100 and S&P 500 must concur), and a **trailing stop** for crash protection into a single daily recommendation — aiming to compound through bull markets while exiting defensively before systemic drawdowns. See [How It Works](#how-it-works) for the mechanics.
+This project is an automated trading monitor system designed for long-term investors tracking 3x leveraged ETFs like TQQQ. It layers a **200-Day SMA + ATR trend signal**, **dual-signal agreement** (the NASDAQ-100 and S&P 500 must concur), a **trailing stop** for crash protection, and an **A2 staged exit** (sell 2/3 on exit, hold 1/3 up to 20 trading days) into a single daily recommendation — aiming to compound through bull markets while exiting defensively before systemic drawdowns. See [How It Works](#how-it-works) for the mechanics.
 
 ---
 
 ## TL;DR
 
-**The strategy:** hold **3× TQQQ only when the NASDAQ-100 *and* S&P 500 both trend bullish** (200-day SMA + 2.5·ATR); otherwise rotate to defensive assets / cash. A **tax-advantaged** account adds an **8% / 60-day S&P trailing stop** for crash protection; a **taxable** account skips it (the stop's extra turnover is net-negative after tax). One daily recommendation, from `bot.py`.
+**The strategy:** hold **3× TQQQ only when the NASDAQ-100 *and* S&P 500 both trend bullish** (200-day SMA + 2.5·ATR); on an exit, apply **A2 staged exit** (sell 2/3 at next open, hold 1/3 for up to 20 trading days — buy back to full if the signal re-enters, else sell the remaining 1/3 on day 20) and rotate sold capital to defensive assets / cash. A **tax-advantaged** account runs **D + A2** (adds an **8% / 60-day S&P trailing stop** for crash protection); a **taxable** account runs **C + A2** (skips the stop because its extra turnover is net-negative after tax). One daily recommendation, from `bot.py`.
 
-**Performance** — 26-year rolling windows, next-day-open execution, era-accurate borrow rates + tax modeling ([methodology](docs/strategies/methodology.md)):
+**Performance** — 26-year rolling windows (pre-A2 baseline), next-day-open execution, era-accurate borrow rates + tax modeling ([methodology](docs/strategies/methodology.md)):
 
 | Configuration | Avg annual return | Worst drawdown | Trades / 26y |
 | :--- | ---: | ---: | ---: |
@@ -17,7 +17,7 @@ This project is an automated trading monitor system designed for long-term inves
 | Dual-signal, no stop (taxable) | 25.8% | −85% | ~9 |
 | Buy & Hold 3× (baseline) | 3.1% | −100% | 1 |
 
-On a single continuous 1990–2026 path, the recommended (with-stop) config returns **≈29%/yr** at **≈−61% max drawdown**, with **Sharpe ≈ 0.67** and **Calmar ≈ 0.47** (Sharpe/Calmar are single-path figures — the rolling engine reports the return distribution + drawdown above, not Sharpe).
+On a single continuous 1990–2026 path in the production `strat_backtest.py` engine, the pre-A2 D config returns **≈21.6%/yr** at **≈−65% max drawdown**, with **Sharpe ≈ 0.64** and **Calmar ≈ 0.33** (adding A2 lifts this to **23.8%/yr**, **−63% max drawdown**, **Sharpe 0.67** — see [staged-exit-analysis](docs/staged-exit-analysis-2026-12.md); an earlier `options/reconstruct_tqqq.py` proxy with calibrated alpha and flat 4.5% cash yield gave ~29% / −61% / Sharpe 0.67 / Calmar 0.47).
 
 **In one line:** it turns a 3× ETF that Buy & Hold takes to ~−100% through the dot-com and 2008 bears into a survivable ~25%/yr compounder — at the cost of a still-deep ~−65% worst case, which is leverage's structural floor (dropping to 2× roughly halves it). Options overlays, an EMA signal, and volatility-targeted sizing were all tried and **did not improve on this** — see [Explored and set aside](#explored-and-set-aside-negative-results).
 
@@ -25,23 +25,24 @@ On a single continuous 1990–2026 path, the recommended (with-stop) config retu
 
 ### How It Works
 
-`bot.py` produces one daily recommendation by stacking three layers, each fixing a weakness of the layer before it. The Discord report shows the underlying signals for transparency, but the headline **recommended action** is the combined verdict of all three. Each layer has its own strategy doc with the full mechanics, backtests, and caveats:
+`bot.py` produces one daily recommendation by stacking four layers, each fixing a weakness of the layer before it. The Discord report shows the underlying signals for transparency, but the headline **recommended action** is the combined verdict of all four. Each layer has its own strategy doc with the full mechanics, backtests, and caveats:
 
 *   **Layer 1 — Core trend signal ([SMA 200 + ATR buffer](docs/strategies/core-trend-signal.md)).** Classifies each index's trend against a 200-day SMA with a volatility buffer sized by Average True Range — bullish above `SMA200 + 2.5*ATR`, bearish below `SMA200 - 2.5*ATR`, hold in between. The ATR buffer widens in volatile markets and tightens in calm ones so the strategy doesn't react to every minor wiggle.
 *   **Layer 2 — Noise filter ([dual-signal agreement](docs/strategies/dual-signal-agreement.md)).** Flips state only when **both** the NASDAQ-100 (^NDX) *and* the S&P 500 (^GSPC) independently agree; if they disagree, it holds the prior position. This filters single-signal head-fakes. It still trades ^NDX (TQQQ) exposure — the S&P is a second confirming vote, not a separate position.
 *   **Layer 3 — Crash protection ([trailing stop](docs/strategies/trailing-stop.md)).** A faster safety net for sharp crashes the slow trend signal would miss: while in a position, track the running peak of the *unleveraged* S&P 500 since entry; the day it closes **8% below that peak**, exit immediately, then block re-entry for a **60-trading-day cooldown**.
+*   **Layer 4 — Staged exit ([A2](docs/staged-exit-analysis-2026-12.md)).** Exits usually fire after a sharp drop that is often followed by a short-term bounce. Instead of liquidating 100% in one open, A2 sells **2/3** at the next open and keeps **1/3** for up to **20 trading days** — buying back to 100% if the signal re-enters inside the window, or selling the last 1/3 on day 20.
 
 ```mermaid
 flowchart LR
-    Cash([In cash]) -->|both bullish| Pos([In position])
-    Pos -->|S&P falls 8%| Cool([Cooldown 60d])
-    Pos -->|trend bearish| Cash
-    Cool -->|60 days elapse| Cash
+    Cash([In cash]) -->|both bullish| Pos([In position 100%])
+    Pos -->|S&P falls 8% or trend bearish| A2([A2 window: hold 1/3, 20d])
+    A2 -->|re-entry inside 20d| Pos
+    A2 -->|day 20 reached| Cash
 ```
 
-The **recommended action** is "in the market" only when both indices agree bullish **and** the trailing stop has not fired. The daily report prints this action twice — once for a **tax-advantaged account** (with the trailing stop) and once for a **taxable account** (dual-signal only, *without* the stop), because the stop's extra turnover is a net-negative return trade after tax (see [Tax Treatment](docs/strategies/tax-treatment.md)).
+The **recommended action** is printed twice — once for a **tax-advantaged account (D + A2)** (with the trailing stop) and once for a **taxable account (C + A2)** (dual-signal + A2, *without* the stop), because the stop's extra turnover is a net-negative return trade after tax (see [Tax Treatment](docs/strategies/tax-treatment.md)).
 
-When the recommendation is **out of TQQQ** (~30% of the time), the report also suggests a **[defensive rotation](docs/strategies/defensive-rotation.md)** — hold the strongest of KMLM / TLT / GLD / SHY by 126-day momentum instead of cash. A proxy-extended backtest (assets spliced onto validated longer-history proxies) shows it adds a **modest ~+3 to +6pp CAGR vs actually holding SGOV** during out-of-market periods, but the drawdown benefit is *not* robust (the −49%→−41% cut was a 2022-specific effect that 2008 didn't repeat) and the managed-futures leg rests on a weak proxy. So it's a small return sweetener, kept as a **live suggestion** rather than a production default — the headline numbers above (cash-modeled) slightly *understate* returns, but the strategy stands on the trend rule + trailing stop.
+When the recommendation is **out of TQQQ** (~30% of the time), the report also suggests a **[defensive rotation](docs/strategies/defensive-rotation.md)** — hold the strongest of KMLM / TLT / GLD / SHY by 126-day momentum instead of cash. A proxy-extended backtest (assets spliced onto validated longer-history proxies) shows it adds a **modest ~+3 to +6pp CAGR vs actually holding SGOV** during out-of-market periods, but the drawdown benefit is *not* robust (the −49%→−41% cut was a 2022-specific effect that 2008 didn't repeat) and the managed-futures leg rests on a weak proxy. So it's a small return sweetener, kept as a **live suggestion** rather than a production default — the headline numbers above (cash-modeled) slightly *understate* returns, but the strategy stands on the trend rule + trailing stop + A2.
 
 ### Explored and set aside (negative results)
 
@@ -136,7 +137,7 @@ For capital that can't take D's −65% drawdown, such as a portfolio after reach
 - **Costs:** the strategies are out of the market about 30% of the time and re-enter late after V-shaped rebounds, so they trail strong bull markets. Since 2008 the US pick returned 8.1% a year versus 10.4% for S&P buy & hold. Plan for a real-world drawdown of about −25% to −30%; a trend filter can't dodge a one-day crash.
 - **In a FIRE simulation** (start NT$30M, NT$0.5–1M a year spending, 20 years, Taiwan AMT):
   - The global pick and the US signal (simulated with the out → cash version) **never fell below NT$20M** in real terms.
-  - VT buy & hold did so in 54–81% of start dates; 60/40 in 26–60%.
+  - VT buy & hold did so in 54–81% of start dates (Round 1, 1990–2006 starts; 65–83% in `fire_plan_simulation` Round 2, 1993–2006 starts); 60/40 in 26–60% (Round 2: 26–63%).
   - Details: [FIRE handoff](docs/fire-handoff/FIRE_research_handoff.md).
 
 Full tables, including rejected variants (VT stops, dual VT/S&P, 2×, vol targeting, GEM): [low-risk-sharpe-research](docs/low-risk-sharpe-research-2026-12.md). Research only — not wired into `bot.py`.
@@ -184,13 +185,13 @@ See [CHANGELOG.md](CHANGELOG.md) for a full history of changes with dates.
 The bot implements a **trend-following strategy** for leveraged ETFs, grounded in a few quantitative-finance principles (the mechanics themselves are in [How It Works](#how-it-works)):
 
 1. **Trend-filtering for leveraged ETFs:** Leveraged ETFs suffer from *volatility decay*. Research (e.g. Meb Faber) shows that 200-day trend filters effectively "clip the left tail" of risk, preventing catastrophic drawdowns during secular bear markets.
-2. **Layered noise-and-crash filtering:** the ATR buffer, dual-signal agreement, and trailing stop each target a distinct failure mode — minor noise, single-signal head-fakes, and fast crashes respectively — rather than leaning on one filter to do everything.
+2. **Layered noise-and-crash filtering:** the ATR buffer, dual-signal agreement, trailing stop, and A2 staged exit each target a distinct failure mode — minor noise, single-signal head-fakes, fast crashes, and post-exit whipsaw bounces respectively — rather than leaning on one filter to do everything.
 3. **Core objective:** improve **risk-adjusted returns** by preserving capital during systemic failures rather than trying to time minor market tops.
 
 ---
 
 ### **System Architecture**
-* **Automation:** Powered by **GitHub Actions**, which runs the script automatically after market close.
+* **Automation:** Powered by **GitHub Actions**, which runs the script automatically after US market close (Tue–Sat 00:30 UTC).
 * **Data Engine:** Uses `yfinance` to fetch reliable, real-time market data.
 * **Notification:** Integrated with **Discord Webhooks** for instant, actionable trading recommendations.
 
@@ -199,8 +200,8 @@ The bot implements a **trend-following strategy** for leveraged ETFs, grounded i
 ### **Getting Started**
 1. **Clone/Fork** this repository.
 2. **Configure Secrets:** Navigate to `Settings` > `Secrets and variables` > `Actions` and add your `DISCORD_WEBHOOK` URL.
-3. **Dependencies:** Install the required libraries
-4. **Automation:** The workflow file `.github/workflows/daily_check.yml` is pre-configured to run automatically every trading day.
+3. **Dependencies:** Install the required libraries with `pip install -r requirements.txt`.
+4. **Automation:** The workflow file `.github/workflows/daily_check.yaml` is pre-configured to run automatically after every US trading day.
 
 ### **Risk Disclaimer**
 This project is for educational and monitoring purposes only. Leveraged ETFs (such as TQQQ) are highly volatile instruments. The 200 SMA strategy is designed to mitigate long-term systemic risk but may face "whipsaw" losses during sideways or consolidating markets. Please assess your risk tolerance before executing real-world trades based on these signals.

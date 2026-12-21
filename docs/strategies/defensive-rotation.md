@@ -14,9 +14,10 @@ The trend strategy sits **out of TQQQ ~30–36% of the time** (transitions and b
 Because SHY is in the set, the rotation **defaults to ~cash** when every risk asset has negative momentum.
 
 > **Status: live display feature; evaluated with proxies but *not* adopted as a
-> production default.** `bot.py`'s `get_current_defensive_rotation()` shows the
-> winner in the daily report, but the [headline strategy numbers](methodology.md)
-> model "out of market" as **cash**. The proxy backtest below (reproduce with
+> production default.** `backtest/strat_backtest.py`'s `get_current_defensive_rotation()`
+> (called by `bot.py`) shows the winner in the daily report, but the
+> [headline strategy numbers](methodology.md) model "out of market" as **cash**.
+> The proxy backtest below (reproduce with
 > `python -m backtest.defensive_rotation_backtest`) shows a modest, *return-only*
 > benefit that does not clearly justify integrating it as a default — see the sober
 > conclusion.
@@ -84,4 +85,4 @@ production default and the headline strategy stands on the trend rule + trailing
 ## Further reading
 
 - [`backtest/defensive_rotation_backtest.py`](../../backtest/defensive_rotation_backtest.py) — the proxy-spliced, validated backtest.
-- [`bot.py`](../../bot.py) `get_current_defensive_rotation()` — the live logic.
+- [`backtest/strat_backtest.py`](../../backtest/strat_backtest.py) `get_current_defensive_rotation()` — the live logic (called by [`bot.py`](../../bot.py)).

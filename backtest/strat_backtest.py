@@ -27,17 +27,22 @@ SIGNAL_CACHE = {}
 # Download helper
 # ---------------------------------------------------------------------------
 
-def _download_with_retry(tickers, period="5y", max_retries=5):
+def _download_with_retry(tickers, period="5y", start=None, max_retries=5, backoff=15):
     """Download yfinance data with exponential back-off retry.
 
     Returns a non-empty DataFrame or raises RuntimeError after all retries.
     """
-    backoff = 15  # seconds between attempts
+    dl_kwargs = {"progress": False, "auto_adjust": False, "threads": False}
+    if start is not None:
+        dl_kwargs["start"] = start
+    else:
+        dl_kwargs["period"] = period
+
     data = pd.DataFrame()
     for attempt in range(1, max_retries + 1):
         try:
-            data = yf.download(tickers, period=period, progress=False, auto_adjust=False, threads=False)
-            if not data.empty:
+            data = yf.download(tickers, **dl_kwargs)
+            if data is not None and not data.empty:
                 return data
         except Exception as e:
             print(f"[yf.download] Exception during download: {e}")
@@ -71,6 +76,11 @@ def get_cached_data(ticker="^NDX", refresh=False, persist=True):
     """
     if refresh:
         DATA_CACHE.pop(ticker, None)
+        if ticker == "^VIX":
+            SIGNAL_CACHE.clear()
+        else:
+            for k in [k for k in SIGNAL_CACHE if k[0] == ticker]:
+                SIGNAL_CACHE.pop(k, None)
 
     if ticker not in DATA_CACHE:
         path = _data_path(ticker)
@@ -80,9 +90,11 @@ def get_cached_data(ticker="^NDX", refresh=False, persist=True):
         else:
             # Download from 1985 to ensure all indicators are fully warmed up,
             # then persist so future runs read from disk instead.
-            df = yf.download(ticker, start="1985-01-01", progress=False, auto_adjust=False)
+            df = _download_with_retry(ticker, start="1985-01-01", max_retries=3, backoff=5)
             if isinstance(df.columns, pd.MultiIndex):
                 df.columns = df.columns.get_level_values(0)
+            if df.empty:
+                raise RuntimeError(f"Empty data returned for ticker '{ticker}'")
             if persist:
                 DATA_DIR.mkdir(parents=True, exist_ok=True)
                 df.to_csv(path)
@@ -474,7 +486,7 @@ class BaseStrategy:
         drop_pct = (current - disp_peak) / disp_peak * 100.0
         distance_pct = drop_pct - (-pct * 100.0)
         return {"state": state, "peak": float(disp_peak), "current": current,
-                "drop_pct": drop_pct, "distance_pct": distance_pct, "cooldown_left": None}
+                "drop_pct": drop_pct, "distance_pct": distance_pct, "cooldown_left": cur_cd}
 
 class BuyAndHold(BaseStrategy):
     def __init__(self):

@@ -4,6 +4,31 @@ All notable changes to this project are documented here.
 
 ---
 
+## [2026-12-21] — Audit fixes, CI, and website data exporter
+
+- **Website exporter**: added `scripts/export_site_data.py` (+ `tests/test_export_site_data.py`)
+  and `.github/workflows/notify-site.yml` to export `tradebot.json` and `lowrisk.json` (now
+  including `qqq1x` Table 7 and `stagedExit` A2 results, and aligning `singlePath` with the
+  production `strat_backtest.py` engine).
+- **Bot & CI fixes**:
+  - Fixed `.github/workflows/daily_check.yaml` cron schedule from `30 0 * * 1-5` (which ran
+    Sun–Thu US evening and skipped Friday's close) to `30 0 * * 2-6` (Tue–Sat UTC), reduced
+    permissions to `contents: read`, converted CRLF to LF, and upgraded actions to Node 24 (`v7`).
+  - Added `.github/workflows/ci.yml` to run `pytest -q` and verify `export_site_data.py`.
+  - Hardened `bot.py`: display actual latest bar date instead of runner UTC wall-clock, replace
+    stale `PRIMARY`/`SECONDARY` labels, add Discord webhook timeout + `raise_for_status()` +
+    2,000-char chunking, and guard `sys.stdout.encoding`.
+  - Fixed `_trailing_stop_status()` to return `cooldown_left` on the `"triggered"` day; updated
+    `get_cached_data(refresh=True)` to retry via `_download_with_retry`, reject empty frames, and
+    invalidate `SIGNAL_CACHE`.
+  - Fixed `show_recent_signals.py` (`KeyError: 'ATR'`, updated to `StagedExitDualSignal`,
+    return-spliced defensive series with `persist=False`).
+- **Data**: refreshed `data/GSPC.csv`, `data/NDX.csv`, `data/VIX.csv` through `2026-12-18` and
+  trimmed partial intraday `2026-12-21` bars from `VT.csv`, `EEM.csv`, `990100-USD-STRD.csv`.
+- **Docs**: updated `README.md` for A2 staged exit (`C+A2` / `D+A2`) and aligned single-path
+  headline figures; updated `options/README.md`, `docs/strategies/defensive-rotation.md`, and
+  `docs/strategies/tax-treatment.md`.
+
 ## [2026-12-21] — Research: low-risk / high-Sharpe (unleveraged trend) screen
 
 - **Added** `backtest/low_risk_screen.py` (+ `_output.md`) and data snapshots `data/VFINX.csv`,
@@ -44,9 +69,20 @@ All notable changes to this project are documented here.
   C + A2, 401k = D + A2. Engine tax bias for A2 ≈ +0.1pp/yr (buy-backs are rare).
 - **Bot**: daily report now runs taxable = C + A2 and 401k/IRA = D + A2 (`StagedExitDualSignal`),
   showing each account's A2 state for the next open (sell 2/3, hold 1/3 day k/20, buy back,
-  sell the last 1/3 on day 20).
+  sell the last 1/3 on day 20) and per-account signal duration (`0b389cf`).
 - **Docs**: `docs/staged-exit-analysis-2026-12.md` (Traditional Chinese); README strategy-docs row.
 - **Data** refreshed to 2026-12-04.
+
+## [2026-08-21 to 2026-11-24] — Rolling 10y, data cache, dynamic leverage screens & live bot fixes
+
+- **2026-11-24 (`d334a60`, `2b0c2e0`)**: live bot refreshes `^NDX`/`^GSPC`/`^VIX` every run,
+  reports actions for the next open, and explains unconfirmed T+2 breaks.
+- **2026-11-04 (`33aca11`)**: bumped `setup-python` to 3.12 for Ubuntu 26.04 runner.
+- **2026-09-01 (`bc6e957`)**: added on-disk `data/` cache, `backtest/fetch_data.py`,
+  `dca_contribution_analysis.py`, `loan_goal_analysis.py`, and `monthly_dca_comparison.py`.
+- **2026-08-28 (`b72f80f`)**: added 10-year rolling window sweep (`backtest/rolling_window_sweep.py`).
+- **2026-08-21 (`6a7fa47`)**: added dynamic 3-gear and vol-target leverage screens
+  (`DynamicLeverageTrend`, `VolTargetLeverage`, both negative/neutral findings).
 
 ---
 
