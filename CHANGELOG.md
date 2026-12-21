@@ -16,7 +16,8 @@ All notable changes to this project are documented here.
   SMA200 ±2.5 ATR band, no stop, → gated Treasuries (8.8% / 0.82 / −17%; 2008+ 6.8% / 0.62 / −17%)
   vs VT B&H 7.8% / 0.51 / −57%. 50/50 US + global: Sharpe 0.92, MaxDD −14%. Trailing stops and
   dual rules on 1× VT fail out-of-sample (2008+ Sharpe 0.12–0.48).
-- **Docs**: `docs/low-risk-sharpe-research-2026-12.md`; README strategy-docs row. Also adds
+- **Docs**: `docs/low-risk-sharpe-research-2026-12.md`; README strategy-docs row and a new README
+  section "Low-Risk Variant — keep the signal, drop the leverage". Also adds
   `docs/fire-handoff/` (FIRE research handoff, committed earlier the same day).
 
 ## [2026-12-18] — Research: Sharpe-improvement screen

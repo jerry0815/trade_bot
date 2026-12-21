@@ -110,6 +110,37 @@ The same configs run over **10-year** windows instead of 26, which yields a much
 - **GSPC stop 8%/60d** — the crash-protection trailing stop (`^GSPC` = the S&P 500 index). While in a position, track the running peak of the **unleveraged** S&P 500 since entry; the day it closes **8% below that peak**, exit immediately, then block re-entry for a **60-trading-day cooldown**. Configs B and D add this stop; A and C do not — which is why B/D share the shallower drawdown floor (−65% worst vs −85%), since the stop, not the entry rule, sets the drawdown.
 - **Two takeaways:** (1) 3× leverage nearly doubles the index's CAGR (D 26.5% vs BH 13.6%) but is almost Sharpe-neutral (0.72 vs 0.67) — the payoff is more absolute return for a survivable drawdown, not a better risk-adjusted ratio. (2) D's worst-case drawdown (−65%) is actually *shallower* than buying and holding the raw index (−83%), because the trend rule + stop exit the dot-com and 2008 bears that a 1× hold rides all the way down.
 
+---
+
+## Low-Risk Variant — keep the signal, drop the leverage
+
+For capital that can't take D's −65% drawdown, such as a portfolio after reaching a FIRE goal, hold an **unleveraged** fund on a trend signal and move out of market to **momentum-gated intermediate Treasuries**. Treasuries are held only while their 126-day momentum is positive; otherwise the sleeve sits in cash. Two picks, one per family:
+
+| Family | Rule | 1992–2026 CAGR | Sharpe | Max DD | 2008+ (out-of-sample) CAGR / Sharpe / Max DD |
+| :--- | :--- | ---: | ---: | ---: | :--- |
+| **US-focused** | Production **D signal → S&P 500 1×**; out → gated Treasuries | **9.4%** | **0.88** | **−14%** | 8.1% / 0.77 / −14% |
+| **Global** | **VT's own** SMA200 ±2.5·ATR band (no stop); out → gated Treasuries | 8.8% | 0.82 | −17% | 6.8% / 0.62 / −17% |
+| Blend | 50% US (D signal → S&P, out → cash) + 50% Global | 8.6% | **0.92** | −14% | 7.1% / 0.71 / −14% |
+| *Benchmark* | VT buy & hold | 7.8% | 0.51 | −57% | 6.9% / 0.43 / −54% |
+| *Benchmark* | 60/40 VT / total bond | 6.2% | 0.62 | −38% | 5.0% / 0.47 / −37% |
+| *Benchmark* | S&P 500 buy & hold | 10.1% | 0.62 | −56% | 10.4% / 0.60 / −52% |
+
+*How these were computed:* close-to-close daily returns with the signal lagged one day. Assumes a non-US investor with 30% withholding on US dividends and interest; pre-capital-gains tax. VT before 2008 is the MSCI World + EM splice, so 2008+ is the honest test. Reproduce with `python backtest/low_risk_screen.py`.
+
+**Takeaways**
+
+- **Returns stay close to buy and hold; the worst drawdown drops to about a third.** The trend versions avoid most of 2000–02 and 2008. Gated Treasuries kept 2022 at about −3% to −5%.
+- **What each family needs:**
+  - **US:** keep D's 8% S&P stop. Without it, 2022 runs to −17%.
+  - **Global:** use VT's *own* band with **no stop**. Trailing stops (6–8%) and dual rules on 1× VT fail out-of-sample (2008+ Sharpe 0.12–0.48): ordinary corrections trigger them, then the 60-day cooldown keeps you out.
+- **Costs:** the strategies are out of the market about 30% of the time and re-enter late after V-shaped rebounds, so they trail strong bull markets. Since 2008 the US pick returned 8.1% a year versus 10.4% for S&P buy & hold. Plan for a real-world drawdown of about −25% to −30%; a trend filter can't dodge a one-day crash.
+- **In a FIRE simulation** (start NT$30M, NT$0.5–1M a year spending, 20 years, Taiwan AMT):
+  - The global pick and the US signal (simulated with the out → cash version) **never fell below NT$20M** in real terms.
+  - VT buy & hold did so in 54–81% of start dates; 60/40 in 26–60%.
+  - Details: [FIRE handoff](docs/fire-handoff/FIRE_research_handoff.md).
+
+Full tables, including rejected variants (VT stops, dual VT/S&P, 2×, vol targeting, GEM): [low-risk-sharpe-research](docs/low-risk-sharpe-research-2026-12.md). Research only — not wired into `bot.py`.
+
 ### Strategy docs (detail + full tables)
 
 Each strategy/feature has its own doc with the mechanics, its full result tables, narrative, and caveats. Headline result per feature:
