@@ -407,6 +407,53 @@ def build_tradebot() -> dict:
             row["best"] = True
         ten_rows.append(row)
 
+    # Table 7 (QQQ 1x)
+    src_q = "docs/strategies/qqq-1x.md"
+    t7 = find_table(read(src_q), after="### Table 7:", header_has=["Setup", "Avg TWR"], source=src_q)
+
+    def _qrow(label: str) -> dict:
+        r = t7.row(label, "Setup")
+        return {"avg": f2(r["Avg TWR"]), "med": f2(r["Med TWR"]),
+                "worst": f2(r["Worst TWR"]), "dd": f2(r["Worst DD"]),
+                "trades": i0(r["Avg Trades"])}
+
+    qqq1x = {
+        "dual": _qrow("Dual-signal agreement"),
+        "dualStop": _qrow("Dual-signal agreement + Trailing Stop 8%/60d"),
+        "bh": _qrow("Buy & Hold"),
+    }
+
+    # Staged exit (A2) comparison (C, C+A2, D, D+A2)
+    src_a2 = "docs/staged-exit-analysis-2026-12.md"
+    ta2 = find_table(read(src_a2), after="## 全部變體比較",
+                     header_has=["變體", "10 年平均 稅前", "10 年平均 稅後", "Sharpe 1990–"], source=src_a2)
+    staged_rows = []
+    for key, label, best in (
+        ("C", "C：雙訊號（無停損）", False),
+        ("C+A2", "C + A2：雙訊號 + 分批出場（應稅帳戶）", True),
+        ("D", "D：雙訊號 + 移動停損", False),
+        ("D+A2", "D + A2：雙訊號 + 移動停損 + 分批出場（免稅帳戶）", True),
+    ):
+        r = ta2.row(key, "變體")
+        row = {
+            "cfg": key, "label": label,
+            "cagr10Pre": f2(r["10 年平均 稅前"]),
+            "cagr10Tax": f2(r["10 年平均 稅後"]),
+            "worst10": f2(r["10 年最差（主要指標）"]),
+            "worstDd10": f2(r["10 年最差回撤"]),
+            "sharpe": f2(r["Sharpe 1990–"]),
+            "cagrFull": f2(r["CAGR 1990–"]),
+            "maxddFull": f2(r["最大回撤 1990–"]),
+            "tradesPerYr": f2(r["交易/年"]),
+        }
+        if best:
+            row["best"] = True
+        staged_rows.append(row)
+    staged_exit = {
+        "rule": "出場時先賣 2/3、保留 1/3 最多 20 個交易日；若期間重新出現進場訊號則買回滿倉，否則第 20 天賣出剩餘 1/3",
+        "rows": staged_rows,
+    }
+
     return {
         "source": SOURCE_URL,
         "headline": {"rows": headline_rows, "singlePath": single},
@@ -415,6 +462,8 @@ def build_tradebot() -> dict:
         "signalSource": {"note": TB_NOTES["signalSource"], "rows": sig_rows},
         "crash": {"events": [s for _, s in TB_CRASH_EVENTS], "series": series},
         "tenYear": {"note": TB_NOTES["tenYear"], "rows": ten_rows},
+        "qqq1x": qqq1x,
+        "stagedExit": staged_exit,
         "negative": [dict(x) for x in TB_NEGATIVE],
         "oos": build_oos(),
     }

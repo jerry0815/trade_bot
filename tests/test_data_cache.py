@@ -78,3 +78,17 @@ def test_bot_refreshes_index_data_used_by_dual_signal(monkeypatch):
                         lambda t, refresh=False, persist=True: calls.append((t, refresh, persist)))
     bot.refresh_live_index_data()
     assert calls == [("^NDX", True, False), ("^GSPC", True, False), ("^VIX", True, False)]
+
+
+def test_refresh_invalidates_signal_cache(tmp_path, monkeypatch):
+    fresh = _ohlc(pd.date_range("2000-01-03", periods=6, freq="D"))
+    monkeypatch.setattr(sb.yf, "download", lambda *a, **k: fresh)
+    sb.SIGNAL_CACHE[("^NDX", 200)] = "stale_ndx"
+    sb.SIGNAL_CACHE[("^GSPC", 200)] = "keep_gspc"
+
+    sb.get_cached_data("^NDX", refresh=True, persist=False)
+    assert ("^NDX", 200) not in sb.SIGNAL_CACHE
+    assert ("^GSPC", 200) in sb.SIGNAL_CACHE
+
+    sb.get_cached_data("^VIX", refresh=True, persist=False)
+    assert sb.SIGNAL_CACHE == {}

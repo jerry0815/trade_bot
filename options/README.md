@@ -61,10 +61,13 @@ regime**.
    regime, ignoring IV-Rank.
 4. **Dynamic** — Model 2 + the full two-sided matrix above.
 
-Plus a research model (`model="hedge_only"`, not in the default table): Model 2 +
-a long put-debit spread held as **insurance** in the bull/transition regimes
-(rolled near expiry, profit-taken on a crash, never sold into a vol spike). It
-tests whether *buying* protection can beat plain Trend — see the finding below.
+Plus three research models (not in the default 4-model table):
+- `model="hedge_only"`: Model 2 + a long put-debit spread held as **insurance** in the
+  bull/transition regimes (rolled near expiry, profit-taken on a crash, never sold into a vol spike).
+- `model="protective_put"`: Model 2 + outright long protective puts.
+- `model="collar"`: Model 2 + zero-/low-cost collar (long protective put funded by short covered call).
+
+All three test whether buying protection can beat plain Trend — see the finding below.
 
 Reported KPIs: ending value, CAGR, max drawdown + duration, Sharpe (Rf=4.5%),
 Sortino, Calmar, total premium collected, total debit paid, total option P&L,

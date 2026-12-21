@@ -1,29 +1,30 @@
-name: QQQ Daily Monitor
+name: Daily Trend Strategy Monitor
 
 on:
   schedule:
-    - cron: '30 0 * * 1-5' 
+    # 00:30 UTC Tue–Sat = 19:30 EST / 20:30 EDT Mon–Fri (after US market close)
+    - cron: '30 0 * * 2-6'
   workflow_dispatch:
+
+permissions:
+  contents: read
 
 jobs:
   run-bot:
     runs-on: ubuntu-latest
-    permissions:
-      contents: write 
     steps:
-      - uses: actions/checkout@v4
-        with:
-          token: ${{ secrets.GITHUB_TOKEN }}
-      
+      - uses: actions/checkout@v7
+
       - name: Set up Python
-        uses: actions/setup-python@v4
+        uses: actions/setup-python@v7
         with:
           python-version: '3.12'
-          
+          cache: 'pip'
+
       - name: Install dependencies
         run: pip install -r requirements.txt
-        
+
       - name: Run Bot
         run: python bot.py
         env:
-          DISCORD_WEBHOOK: ${{ secrets.DISCORD_WEBHOOK }}
+          DISCORD_WEBHOOK: ${{ secrets.DISCORD_WEBHOOK }}

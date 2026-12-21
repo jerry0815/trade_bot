@@ -4,7 +4,7 @@ from fractions import Fraction
 import pandas as pd
 import sys
 # Ensure Windows terminal doesn't crash when printing emojis
-if sys.stdout.encoding.lower() != 'utf-8':
+if (sys.stdout.encoding or '').lower() != 'utf-8':
     sys.stdout.reconfigure(encoding='utf-8')
 
 from backtest.strat_backtest import (SMATrendFollowing, StagedExitDualSignal, _download_with_retry,
@@ -129,7 +129,8 @@ def generate_market_report(strategy, strategy_d, strategy_d_notax, monitor_ticke
     else:
         change_alert = "✅ Status: No change in signal."
 
-    date_str = pd.Timestamp.now().strftime("%Y-%m-%d")
+    latest_bar = shared_data.index[-1] if len(shared_data.index) > 0 else pd.Timestamp.now()
+    date_str = pd.Timestamp(latest_bar).strftime("%Y-%m-%d")
 
     def format_signal_section(title, ticker, stats):
         # Band reading only. This section used to print the streak of a
@@ -182,15 +183,15 @@ def generate_market_report(strategy, strategy_d, strategy_d_notax, monitor_ticke
     )
 
     message = (
-        f"📅 **Market Monitor Report ({date_str})**\n"
+        f"📅 **Market Monitor Report ({date_str} close)**\n"
         f"ⓘ Recommended actions are for the next market open.\n"
         f"{change_alert}\n"
         f"--------------------------\n"
-        f"{format_signal_section('PRIMARY SIGNAL - S&P 500', sp500_ticker, stats_sp500)}\n\n"
-        f"{format_signal_section('SECONDARY SIGNAL - NASDAQ', monitor_ticker, stats_ndx)}\n"
+        f"{format_signal_section('S&P 500 SIGNAL', sp500_ticker, stats_sp500)}\n\n"
+        f"{format_signal_section('NASDAQ SIGNAL', monitor_ticker, stats_ndx)}\n"
         f"--------------------------\n"
         f"💰 **ASSET ALLOCATION**\n"
-        f"• Offensive ({leveraged_ticker}): {stats_ndx['leveraged_price']:.2f} (Adjust based on primary signal)\n"
+        f"• Offensive ({leveraged_ticker}): {stats_ndx['leveraged_price']:.2f} (dual-signal agreement)\n"
         f"{def_msg}\n"
         f"--------------------------\n"
         f"{format_trailing_stop(ts)}\n"
@@ -204,6 +205,39 @@ def generate_market_report(strategy, strategy_d, strategy_d_notax, monitor_ticke
     )
     
     return message
+
+
+DISCORD_MAX_LEN = 2000
+
+
+def _split_discord_chunks(message: str, limit: int = DISCORD_MAX_LEN) -> list[str]:
+    """Split a long message on newline boundaries so every chunk fits Discord's limit."""
+    if len(message) <= limit:
+        return [message]
+    chunks, buf = [], ""
+    for line in message.splitlines(keepends=True):
+        if len(line) > limit:
+            if buf:
+                chunks.append(buf.rstrip("\n"))
+                buf = ""
+            for i in range(0, len(line), limit):
+                chunks.append(line[i:i + limit])
+        elif len(buf) + len(line) > limit:
+            chunks.append(buf.rstrip("\n"))
+            buf = line
+        else:
+            buf += line
+    if buf:
+        chunks.append(buf.rstrip("\n"))
+    return chunks
+
+
+def send_discord_message(webhook_url: str, message: str, timeout: int = 30) -> None:
+    """Send message to Discord webhook, splitting if needed and raising on HTTP errors."""
+    for chunk in _split_discord_chunks(message):
+        resp = requests.post(webhook_url, json={"content": chunk}, timeout=timeout)
+        resp.raise_for_status()
+
 
 def run_bot():
     webhook_url = os.environ.get("DISCORD_WEBHOOK")
@@ -221,7 +255,7 @@ def run_bot():
     
     # Send to Discord
     if webhook_url:
-        requests.post(webhook_url, json={"content": message})
+        send_discord_message(webhook_url, message)
     else:
         print(message)
     

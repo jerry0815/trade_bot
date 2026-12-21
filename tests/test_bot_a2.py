@@ -228,3 +228,37 @@ def test_report_shows_account_durations_and_no_stale_index_duration(monkeypatch)
     assert "Duration:" not in msg          # old single-index T+2 streak is gone
     assert msg.split("RECOMMENDED ACTION")[1].count("Signal: OUT — exited") == 2
     assert "close below lower band" in msg
+    assert "PRIMARY SIGNAL" not in msg and "SECONDARY SIGNAL" not in msg
+    # Report header date uses latest market bar date, not wall-clock UTC
+    expected_date = pd.bdate_range("2025-01-01", periods=len(UPTREND) + 6)[-1].strftime("%Y-%m-%d")
+    assert f"({expected_date} close)" in msg
+
+
+def test_trailing_stop_triggered_day_reports_cooldown_left(monkeypatch):
+    st = _stats(monkeypatch, UPTREND + [UPTREND[-1] * 0.91], stop=True)
+    assert st["trailing_stop"]["state"] == "triggered"
+    assert st["trailing_stop"]["cooldown_left"] == 60
+
+
+def test_discord_chunking_and_http_error(monkeypatch):
+    long_msg = "\n".join(f"line {i:03d} " + "x" * 90 for i in range(30))
+    chunks = bot._split_discord_chunks(long_msg, limit=2000)
+    assert len(chunks) >= 2 and all(len(c) <= 2000 for c in chunks)
+
+    posted = []
+
+    class _Resp:
+        def __init__(self, fail=False):
+            self.fail = fail
+
+        def raise_for_status(self):
+            if self.fail:
+                raise RuntimeError("HTTP 400")
+
+    monkeypatch.setattr(bot.requests, "post", lambda url, json, timeout: (posted.append((url, json["content"], timeout)), _Resp())[1])
+    bot.send_discord_message("https://example.invalid/hook", long_msg, timeout=15)
+    assert len(posted) == len(chunks) and all(t == 15 for _, _, t in posted)
+
+    monkeypatch.setattr(bot.requests, "post", lambda url, json, timeout: _Resp(fail=True))
+    with pytest.raises(RuntimeError, match="HTTP 400"):
+        bot.send_discord_message("https://example.invalid/hook", "hi")

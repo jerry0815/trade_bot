@@ -26,7 +26,7 @@ Rolling 26-year methodology per [Methodology](methodology.md).
 | Dual-signal | **25.81%** | **23.61%** | **24.24%** | 9.56% | +2.19 | -87.57% | -85.45% | 9 |
 | Dual-signal + peak stop 8/60 | 24.59% | 19.82% | 20.38% | **10.01%** | +4.78 | **-67.36%** | -56.28% | 18 |
 
-> **Caveats:** fixed 25% short-term / 15% long-term rates (engine defaults) — actual rates vary by bracket, jurisdiction, and holding-period edge cases not modeled here. Overlapping-window caveat applies.
+> **Caveats:** fixed 25% short-term / 15% long-term rates (US defaults) — actual rates vary by bracket, jurisdiction, and holding-period edge cases not modeled here. For **Taiwan tax residents** (overseas capital gains taxed under AMT only above NT$7.5M/yr realized gains), dropping the stop for tax reasons does *not* automatically apply; see [FIRE research handoff](../fire-handoff/FIRE_research_handoff.md). For after-tax results with **A2 staged exit** (`C+A2`, 26.27% → 27.24% 10-yr avg), see [staged-exit-analysis](../staged-exit-analysis-2026-12.md). Overlapping-window caveat applies.
 
 ---
 
@@ -34,3 +34,4 @@ Rolling 26-year methodology per [Methodology](methodology.md).
 
 - [Taxable account write-up (2026-08-06)](../taxable-account-2026-08-06.md) — full analysis.
 - [Trailing-stop tax-aware out-of-sample (2026-08-02)](../trailing-stop-loss-tax-aware-out-of-sample-2026-08-02.md)
+- [A2 staged-exit analysis (2026-12-06)](../staged-exit-analysis-2026-12.md) — C+A2 / D+A2 after-tax comparison.
