@@ -4,6 +4,21 @@ All notable changes to this project are documented here.
 
 ---
 
+## [2026-12-21] — Research: low-risk / high-Sharpe (unleveraged trend) screen
+
+- **Added** `backtest/low_risk_screen.py` (+ `_output.md`) and data snapshots `data/VFINX.csv`,
+  `data/VFITX.csv`, `data/VBMFX.csv`, `data/PRITX.csv`, `data/VGTSX.csv`, `data/FVX.csv`, plus the
+  VT-splice inputs `data/990100-USD-STRD.csv`, `data/EEM.csv`, `data/VT.csv`. Screens unleveraged
+  trend strategies in two families (global / US-focused), 1992–2026 with 2008+ out-of-sample,
+  30% withholding on US income. No engine or bot changes.
+- **Finding**: US pick = D signal → S&P 1×, out → momentum-gated intermediate Treasuries
+  (9.4% / Sharpe 0.88 / MaxDD −14%; 2008+ 8.1% / 0.77 / −14%). Global pick = VT's own
+  SMA200 ±2.5 ATR band, no stop, → gated Treasuries (8.8% / 0.82 / −17%; 2008+ 6.8% / 0.62 / −17%)
+  vs VT B&H 7.8% / 0.51 / −57%. 50/50 US + global: Sharpe 0.92, MaxDD −14%. Trailing stops and
+  dual rules on 1× VT fail out-of-sample (2008+ Sharpe 0.12–0.48).
+- **Docs**: `docs/low-risk-sharpe-research-2026-12.md`; README strategy-docs row. Also adds
+  `docs/fire-handoff/` (FIRE research handoff, committed earlier the same day).
+
 ## [2026-12-18] — Research: Sharpe-improvement screen
 
 - **Added** `backtest/sharpe_improvement_screen.py` (+ `_output.md`) and data snapshots
