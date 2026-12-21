@@ -1,0 +1,99 @@
+"""Tests for scripts/export_site_data.py (website data exporter).
+
+Network-free: the exporter only reads committed markdown outputs/docs.
+"""
+import json
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+SCRIPT = REPO_ROOT / "scripts" / "export_site_data.py"
+sys.path.insert(0, str(REPO_ROOT / "scripts"))
+import export_site_data as esd  # noqa: E402
+
+
+@pytest.fixture(scope="module")
+def exported(tmp_path_factory):
+    out = tmp_path_factory.mktemp("site_data")
+    res = subprocess.run([sys.executable, str(SCRIPT), "--out", str(out)], cwd=REPO_ROOT,
+                         capture_output=True, text=True, timeout=120)
+    assert res.returncode == 0, res.stderr
+    return out
+
+
+def _load(out, name):
+    return json.loads((out / f"{name}.json").read_text(encoding="utf-8"))
+
+
+def test_writes_exactly_the_envelopes(exported):
+    assert sorted(p.name for p in exported.iterdir()) == ["lowrisk.json", "tradebot.json"]
+    for name in ("tradebot", "lowrisk"):
+        env = _load(exported, name)
+        assert env["schema_version"] == 1
+        assert env["name"] == name
+        assert env["source"]["repo"] == "jerry0815/trade_bot"
+        assert env["source"]["commit"]
+        assert env["source"]["generated_at"].endswith("Z")
+        assert isinstance(env["data"], dict)
+
+
+def test_tradebot_key_values(exported):
+    d = _load(exported, "tradebot")["data"]
+    assert set(d) >= {"source", "headline", "table1_3x", "smaVsEma", "signalSource",
+                      "crash", "tenYear", "negative", "oos"}
+    head = {r["config"]: r for r in d["headline"]["rows"]}
+    rec = head["雙訊號 + 移動停損（免稅帳戶，推薦）"]
+    assert (rec["avg"], rec["dd"], rec["trades"]) == (24.59, -64.78, 18)
+    assert d["headline"]["singlePath"] == {"cagr": 29, "maxdd": -61, "sharpe": 0.67, "calmar": 0.47}
+    assert d["smaVsEma"]["sma"]["avg"] == [13.89, 20.57, 23.33]
+    best = [r["setup"] for r in d["signalSource"]["rows"] if r.get("best")]
+    assert best == ["雙訊號一致", "雙訊號 + 移動停損 8%/60d"]
+    assert d["crash"]["series"][0]["values"][1] == -99.95
+    ten_d = next(r for r in d["tenYear"]["rows"] if r["cfg"] == "D")
+    assert (ten_d["avg"], ten_d["sharpe"], ten_d["dd"]) == (26.5, 0.72, -64.8)
+    assert d["oos"]["oosRank"] == 30 and d["oos"]["variants"] == 44
+    assert d["oos"]["median"] == 30.0 and d["oos"]["min"] == 15.70
+
+
+def test_lowrisk_key_values(exported):
+    d = _load(exported, "lowrisk")["data"]
+    picks = {p["key"]: p for p in d["picks"]}
+    assert picks["U2"]["full"] == {"cagr": 9.4, "sharpe": 0.88, "maxdd": -14}
+    assert picks["G2"]["oos"] == {"cagr": 6.8, "sharpe": 0.62, "maxdd": -17}
+    assert picks["VT"]["bench"] is True and picks["U2"]["best"] is True
+    g2 = next(r for r in d["global"] if r["strategy"].startswith("G2"))
+    assert (g2["y2008"], g2["worst10y"], g2["best"]) == (3, 4.0, True)
+    assert d["rejectedVt"][0]["oos"] == "4.4% / 0.45"
+    fire = d["fire"][0]
+    assert (fire["pBelow20m"], fire["median20yReal"]) == (0.54, 53650000)
+    assert d["tweaks"][2]["cagr"] == "18.0–19.2%"
+    cand = next(r for r in d["sleeve"] if r.get("best"))
+    assert (cand["maxdd"], cand["rolling10ySharpe"]) == (-55, 0.8)
+
+
+def test_table_lookup_is_by_label_not_position():
+    md = "\n".join([
+        "## Section",
+        "",
+        "| Strategy | CAGR % |",
+        "| :--- | ---: |",
+        "| **B row** | **2.50** |",
+        "| | |",
+        "| A row | −1.25 |",
+        "",
+    ])
+    t = esd.find_table(md, after="## Section", header_has=["Strategy"])
+    assert esd.f2(t.row("A row")["CAGR %"]) == -1.25
+    assert esd.f2(t.row("B row")["CAGR %"]) == 2.5
+    assert esd.rnd(esd.num("-1.25"), 1) == -1.3  # half-up, away from zero
+    with pytest.raises(esd.ExportError):
+        t.row("missing")
+
+
+def test_money_parser():
+    assert esd.wan("5,365萬") == 53_650_000
+    assert esd.wan("1.35億") == 135_000_000
+    assert esd.wan("0") == 0

@@ -162,6 +162,18 @@ Each strategy/feature has its own doc with the mechanics, its full result tables
 
 ---
 
+### **Website data**
+
+The research numbers on [jerry0815.github.io](https://jerry0815.github.io/trade-bot/) are exported from this repo by [`scripts/export_site_data.py`](scripts/export_site_data.py):
+
+```bash
+python scripts/export_site_data.py --out <dir>   # writes tradebot.json and lowrisk.json
+```
+
+It only reads committed outputs and docs (`backtest/*_output.md`, this README, `docs/**`) with the standard library — no network, no re-run backtests. Regenerate those outputs, commit, and the site picks the new numbers up on its next build. On every push to `main`, [`.github/workflows/notify-site.yml`](.github/workflows/notify-site.yml) triggers that build right away if the `SITE_DISPATCH_TOKEN` secret is set (a fine-grained token with Contents read/write on `jerry0815/jerry0815.github.io` only); without it the site still rebuilds daily.
+
+---
+
 ### **Changelog**
 
 See [CHANGELOG.md](CHANGELOG.md) for a full history of changes with dates.

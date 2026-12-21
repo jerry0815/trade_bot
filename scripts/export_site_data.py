@@ -1,0 +1,672 @@
+#!/usr/bin/env python3
+"""Export this repo's research numbers for the personal website.
+
+    python scripts/export_site_data.py --out <dir>
+
+Writes two envelope files into <dir> (schema v1, see the website repo's
+DATA_CONTRACT.md):
+
+* ``tradebot.json`` -> ``src/data/tradebot.json`` on the site
+* ``lowrisk.json``  -> ``src/data/lowrisk.json`` on the site
+
+The numbers are read from committed, generated outputs and the docs tables
+they are copied into (``backtest/*_output.md``, ``README.md``,
+``docs/**/*.md``). Nothing is re-run and nothing is fetched. Tables are found
+by a nearby heading or by their header row, and rows are matched by their
+label, so reordering or adding rows does not break the export.
+
+Labels on the site are Traditional Chinese; the label maps below hold the
+exact site strings. Short prose fields (notes, verdicts, the negative-results
+list) have no structured source and are constants here.
+
+Uses only the Python standard library. Exits non-zero if a dataset cannot be
+produced.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import subprocess
+import sys
+from datetime import datetime, timezone
+from decimal import ROUND_HALF_UP, Decimal
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+REPO_SLUG = "jerry0815/trade_bot"
+SOURCE_URL = "https://github.com/jerry0815/trade_bot"
+SCHEMA_VERSION = 1
+
+
+class ExportError(RuntimeError):
+    pass
+
+
+# ---------------------------------------------------------------------------
+# Markdown helpers
+# ---------------------------------------------------------------------------
+
+def read(rel: str) -> str:
+    path = REPO_ROOT / rel
+    if not path.is_file():
+        raise ExportError(f"missing source file: {rel}")
+    return path.read_text(encoding="utf-8")
+
+
+def clean_cell(cell: str) -> str:
+    """Strip markdown emphasis and surrounding whitespace from a table cell."""
+    s = cell.strip()
+    s = s.replace("**", "").replace("`", "")
+    s = re.sub(r"(?<!\w)\*(?!\s)(.+?)(?<!\s)\*(?!\w)", r"\1", s)  # *italic*
+    return s.strip()
+
+
+def norm_label(s: str) -> str:
+    return re.sub(r"\s+", " ", clean_cell(s)).strip().lower()
+
+
+def _split_row(line: str) -> list[str]:
+    s = line.strip()
+    if s.startswith("|"):
+        s = s[1:]
+    if s.endswith("|"):
+        s = s[:-1]
+    return [c.strip() for c in s.split("|")]
+
+
+def _is_sep(cells: list[str]) -> bool:
+    return bool(cells) and all(re.fullmatch(r":?-{2,}:?", c.strip()) for c in cells)
+
+
+class Table:
+    def __init__(self, header: list[str], rows: list[list[str]]):
+        self.header = [clean_cell(h) for h in header]
+        self.rows = rows  # raw cells (cleaned)
+
+    def col(self, name: str) -> int:
+        want = norm_label(name)
+        for i, h in enumerate(self.header):
+            if norm_label(h) == want:
+                return i
+        raise ExportError(f"column {name!r} not in table header {self.header}")
+
+    def records(self) -> list[dict[str, str]]:
+        return [dict(zip(self.header, r)) for r in self.rows]
+
+    def find(self, **match: str) -> dict[str, str]:
+        """Return the single row whose cells equal ``match`` (column -> label).
+
+        Keys use the header text; pass them via a dict because headers have
+        spaces: ``t.find(**{"Strategy": "VT buy & hold"})``.
+        """
+        hits = []
+        for rec in self.records():
+            if all(norm_label(rec.get(k, "")) == norm_label(v) for k, v in match.items()):
+                hits.append(rec)
+        if len(hits) != 1:
+            raise ExportError(f"expected 1 row matching {match}, found {len(hits)}")
+        return hits[0]
+
+    def row(self, label: str, col: str | None = None) -> dict[str, str]:
+        return self.find(**{col or self.header[0]: label})
+
+
+def tables_in(text: str) -> list[tuple[int, Table]]:
+    """All pipe tables in ``text`` as (start line index, Table)."""
+    lines = text.splitlines()
+    out = []
+    i = 0
+    while i < len(lines) - 1:
+        if lines[i].lstrip().startswith("|") and lines[i + 1].lstrip().startswith("|"):
+            header = _split_row(lines[i])
+            sep = _split_row(lines[i + 1])
+            if _is_sep(sep) and len(sep) == len(header):
+                rows = []
+                j = i + 2
+                while j < len(lines) and lines[j].lstrip().startswith("|"):
+                    cells = _split_row(lines[j])[: len(header)]
+                    cells = [clean_cell(c) for c in cells]
+                    if any(cells):  # skip blank spacer rows like "| | | |"
+                        cells += [""] * (len(header) - len(cells))
+                        rows.append(cells)
+                    j += 1
+                out.append((i, Table(header, rows)))
+                i = j
+                continue
+        i += 1
+    return out
+
+
+def find_table(text: str, *, after: str | None = None, header_has: list[str] | None = None,
+               source: str = "?") -> Table:
+    """First table after the line containing ``after`` whose header has all of
+    ``header_has`` (case-insensitive substring match on header cells)."""
+    lines = text.splitlines()
+    start = 0
+    if after is not None:
+        idx = [k for k, ln in enumerate(lines) if after.lower() in ln.lower()]
+        if not idx:
+            raise ExportError(f"{source}: anchor {after!r} not found")
+        start = idx[0]
+    for pos, t in tables_in(text):
+        if pos < start:
+            continue
+        if header_has:
+            hdr = [norm_label(h) for h in t.header]
+            if not all(any(norm_label(w) == h for h in hdr) for w in header_has):
+                continue
+        return t
+    raise ExportError(f"{source}: no table after {after!r} with header {header_has}")
+
+
+# ---------------------------------------------------------------------------
+# Number helpers
+# ---------------------------------------------------------------------------
+
+def num(cell: str) -> Decimal:
+    """Parse '24.59%', '−64.78%', '**0.72**', '+5%', '1,234' into a Decimal."""
+    s = clean_cell(cell)
+    s = s.replace("\u2212", "-").replace("\u2013", "-").replace(",", "")
+    s = s.replace("%", "").replace("~", "").replace("≈", "").strip()
+    m = re.fullmatch(r"[+-]?\d+(?:\.\d+)?", s)
+    if not m:
+        raise ExportError(f"not a number: {cell!r}")
+    return Decimal(s)
+
+
+def rnd(value, places: int):
+    """Round half-up; places=0 gives an int, otherwise a float."""
+    d = value if isinstance(value, Decimal) else num(str(value))
+    if places == 0:
+        return int(d.quantize(Decimal(1), rounding=ROUND_HALF_UP))
+    return float(d.quantize(Decimal(1).scaleb(-places), rounding=ROUND_HALF_UP))
+
+
+def f2(cell: str) -> float:
+    return float(num(cell))
+
+
+def i0(cell: str) -> int:
+    return rnd(num(cell), 0)
+
+
+def wan(cell: str) -> int:
+    """Chinese money: '5,365萬' -> 53650000, '1.35億' -> 135000000, '0' -> 0."""
+    s = clean_cell(cell).replace(",", "")
+    if s.endswith("億"):
+        return int(Decimal(s[:-1]) * 100_000_000)
+    if s.endswith("萬"):
+        return int(Decimal(s[:-1]) * 10_000)
+    return int(Decimal(s))
+
+
+# ---------------------------------------------------------------------------
+# tradebot.json
+# ---------------------------------------------------------------------------
+
+# Prose-only fields: no structured source, kept as constants (site strings).
+TB_NOTES = {
+    "table1_3x": "^NDX，3× 槓桿，26 年滾動視窗（172 個），1986-04-29 ~ 2000-07-28 起始",
+    "smaVsEma": "^NDX 自身訊號，各槓桿層級（Table 1）",
+    "signalSource": "3× ^NDX，SMA 200 (ATR×2.5)，26 年滾動視窗（172 個）",
+    "tenYear": "365 個逐月重疊的 10 年視窗（1986–2016 起始），隔日開盤成交，稅前",
+}
+
+TB_NEGATIVE = [
+    {"idea": "選擇權疊加（Covered call / Collar / 保護性賣權）",
+     "result": "Calmar：純趨勢 0.35–0.47 vs 所有疊加 ≤ 0.18；Collar 為負", "verdict": "放棄"},
+    {"idea": "EMA 50/200 取代 SMA 200",
+     "result": "報酬幾乎相同，但回撤在各槓桿層級都較深", "verdict": "中性 → 保留 SMA"},
+    {"idea": "波動率目標部位調整",
+     "result": "Sharpe 0.66–0.68 vs 0.67，與趨勢規則重複", "verdict": "中性"},
+    {"idea": "動態三檔槓桿（中間檔 1–2×）",
+     "result": "Calmar 0.22–0.23 vs 0.31，回撤更深（-89% ~ -93%）", "verdict": "負面"},
+    {"idea": "波動率放大槓桿至 4×/5×",
+     "result": "上限越高 Calmar / Sharpe 單調變差", "verdict": "否定"},
+    {"idea": "Velocity stop（固定視窗停損）",
+     "result": "崩盤保護相當或更好，但報酬成本高 3–6 倍且交易更多", "verdict": "不採用"},
+]
+
+# README "Backtest Results — Final Decision" table: source label -> site label
+TB_HEADLINE = [
+    ("Dual-signal agreement + Trailing Stop 8%/60d", "雙訊號 + 移動停損（免稅帳戶，推薦）"),
+    ("Dual-signal agreement (no stop)", "雙訊號，無停損（應稅帳戶）"),
+    ("Buy & Hold (baseline)", "3× 買進持有（基準）"),
+]
+
+# docs/strategies/core-trend-signal.md Table 1 strategy -> site label
+TB_TABLE1 = [
+    ("Buy & Hold", "買進持有"),
+    ("SMA 200 (ATR x2.5, T+2)", "SMA 200 (ATR×2.5, T+2)"),
+    ("EMA 50/200", "EMA 50/200"),
+    ("VIX < 25", "VIX < 25"),
+    ("RSI 30/70", "RSI 30/70"),
+]
+TB_TIERS = [("1x", "1×"), ("2x", "2×"), ("3x", "3×")]
+
+# docs/strategies/dual-signal-agreement.md Table 4 setup -> (site label, best)
+TB_SIGNAL = [
+    ("NDX own signal", "NDX 自身訊號", False),
+    ("NDX own signal [T+2]", "NDX 自身訊號 [T+2]", False),
+    ("S&P 500 signal", "S&P 500 訊號", False),
+    ("S&P 500 signal [T+2]", "S&P 500 訊號 [T+2]", False),
+    ("Dual-signal agreement", "雙訊號一致", True),
+    ("Dual-signal agreement [T+2]", "雙訊號一致 [T+2]", False),
+    ("Dual-signal agreement + Trailing Stop 8%/60d", "雙訊號 + 移動停損 8%/60d", True),
+]
+
+# docs/strategies/trailing-stop.md Table 5
+TB_CRASH_EVENTS = [
+    ("Black Monday 1987", "1987 黑色星期一"),
+    ("Dot-com crash", "網路泡沫"),
+    ("2008 GFC", "2008 金融海嘯"),
+    ("COVID crash", "COVID 崩盤"),
+    ("2022 rate-shock bear", "2022 升息熊市"),
+]
+TB_CRASH_SERIES = [
+    ("Buy & Hold (3x)", "3× 買進持有"),
+    ("C: Dual-signal agreement", "雙訊號（無停損）"),
+    ("D: Dual-signal agreement + Trailing Stop 8%/60d", "雙訊號 + 移動停損"),
+]
+
+# README 10-year table: Cfg -> (site strategy label, best)
+TB_TENYEAR = [
+    ("A", "SMA + T+2（舊版基準）", False),
+    ("B", "A + S&P 停損 8%/60d", False),
+    ("C", "雙訊號（無 T+2）", False),
+    ("D", "雙訊號 + S&P 停損 8%/60d（推薦）", True),
+    ("BH", "NDX 1× 買進持有", False),
+]
+
+
+def _oos_variant_label(family: str, atr: str, signal: str, t2: str) -> str:
+    atr = atr.strip()
+    atr_s = "無 ATR" if atr.lower() == "none" else "ATR×" + atr.lstrip("x×")
+    sig_s = "S&P 訊號" if "S&P" in signal else "NDX 自身訊號"
+    t2_s = "T+2 開" if t2.strip().lower() == "on" else "T+2 關"
+    return f"{family}, {atr_s}, {sig_s}, {t2_s}"
+
+
+def build_oos() -> dict:
+    src = "docs/out-of-sample-validation-2026-07-28.md"
+    text = read(src)
+    m = re.search(r"IN-SAMPLE WINNER:\s*(\w+)\s*\|\s*ATR=(\S+)\s*\|\s*Signal=([^|]+?)\s*\|\s*T\+2=(\w+)", text)
+    if not m:
+        raise ExportError(f"{src}: IN-SAMPLE WINNER line not found")
+    fam, atr, sig, t2 = m.groups()
+    m2 = re.search(r"Selection-phase[^\n]*?Avg TWR\s*([\d.]+)%", text)
+    if not m2:
+        raise ExportError(f"{src}: selection-phase Avg TWR not found")
+    in_twr = float(m2.group(1))
+
+    variants = []  # (family, atr, signal, t2, twr)
+    for family in ("SMA", "EMA"):
+        t = find_table(text, after=f"### {family} — Out-of-Sample Evaluation",
+                       header_has=["ATR", "Signal", "T+2", "TWR"], source=src)
+        for r in t.records():
+            variants.append((family, r["ATR"], r["Signal"], r["T+2"], num(r["TWR"])))
+    if not variants:
+        raise ExportError(f"{src}: no out-of-sample variants")
+
+    def same(v, f, a, s, t):
+        return (v[0] == f and v[1].strip() == a.strip() and norm_label(v[2]) == norm_label(s)
+                and v[3].strip().lower() == t.strip().lower())
+
+    winners = [v for v in variants if same(v, fam, atr, sig, t2)]
+    if len(winners) != 1:
+        raise ExportError(f"{src}: in-sample winner row not found in appendix tables")
+    win = winners[0]
+    ranked = sorted(variants, key=lambda v: v[4], reverse=True)
+    rank = 1 + sum(1 for v in variants if v[4] > win[4])
+    best = ranked[0]
+    twrs = sorted(v[4] for v in variants)
+    n = len(twrs)
+    median = twrs[n // 2] if n % 2 else (twrs[n // 2 - 1] + twrs[n // 2]) / 2
+    return {
+        "inSampleWinner": _oos_variant_label(*win[:4]),
+        "inSampleTwr": in_twr,
+        "oosTwr": float(win[4]),
+        "oosRank": rank,
+        "variants": n,
+        "oosBest": _oos_variant_label(*best[:4]),
+        "oosBestTwr": float(best[4]),
+        "median": rnd(median, 2),
+        "min": float(twrs[0]),
+    }
+
+
+def build_tradebot() -> dict:
+    readme = read("README.md")
+
+    # headline
+    t = find_table(readme, after="## Backtest Results — Final Decision",
+                   header_has=["Configuration", "Avg TWR", "Worst DD"], source="README.md")
+    headline_rows = []
+    for src_label, site_label in TB_HEADLINE:
+        r = t.row(src_label, "Configuration")
+        headline_rows.append({"config": site_label, "avg": f2(r["Avg TWR"]),
+                              "dd": f2(r["Worst DD"]), "trades": i0(r["Avg Trades"])})
+    m = re.search(r"returns\s*\**≈\s*([\d.]+)%/yr\**\s*at\s*\**≈\s*([−-]?[\d.]+)%\s*max drawdown\**"
+                  r".*?Sharpe\s*≈\s*([\d.]+)\**.*?Calmar\s*≈\s*([\d.]+)", readme, re.S)
+    if not m:
+        raise ExportError("README.md: single-path summary (≈CAGR / maxDD / Sharpe / Calmar) not found")
+    single = {"cagr": rnd(num(m.group(1)), 0), "maxdd": rnd(num(m.group(2)), 0),
+              "sharpe": f2(m.group(3)), "calmar": f2(m.group(4))}
+
+    # Table 1 (core trend signal)
+    src = "docs/strategies/core-trend-signal.md"
+    core = read(src)
+    t1 = find_table(core, after="### Table 1:", header_has=["Leverage", "Strategy", "Avg TWR"], source=src)
+    rows3 = []
+    for src_label, site_label in TB_TABLE1:
+        r = t1.find(**{"Leverage": "3x", "Strategy": src_label})
+        rows3.append({"strategy": site_label, "avg": f2(r["Avg TWR"]), "med": f2(r["Med TWR"]),
+                      "worst": f2(r["Worst TWR"]), "dd": f2(r["Worst DD"]),
+                      "trades": i0(r["Avg Trades"])})
+    sma_ema = {"note": TB_NOTES["smaVsEma"], "tiers": [s for _, s in TB_TIERS]}
+    for key, label in (("sma", "SMA 200 (ATR x2.5, T+2)"), ("ema", "EMA 50/200")):
+        avg, dd = [], []
+        for tier, _ in TB_TIERS:
+            r = t1.find(**{"Leverage": tier, "Strategy": label})
+            avg.append(f2(r["Avg TWR"]))
+            dd.append(f2(r["Worst DD"]))
+        sma_ema[key] = {"avg": avg, "dd": dd}
+
+    # Table 4 (signal source)
+    src = "docs/strategies/dual-signal-agreement.md"
+    t4 = find_table(read(src), after="### Table 4:", header_has=["Setup", "Avg TWR"], source=src)
+    sig_rows = []
+    for src_label, site_label, best in TB_SIGNAL:
+        r = t4.row(src_label, "Setup")
+        row = {"setup": site_label, "avg": f2(r["Avg TWR"]), "med": f2(r["Med TWR"]),
+               "worst": f2(r["Worst TWR"]), "dd": f2(r["Worst DD"]), "trades": i0(r["Avg Trades"])}
+        if best:
+            row["best"] = True
+        sig_rows.append(row)
+
+    # Table 5 (crash events)
+    src = "docs/strategies/trailing-stop.md"
+    t5 = find_table(read(src), after="### Table 5:", header_has=["Setup"], source=src)
+    series = []
+    for src_label, site_label in TB_CRASH_SERIES:
+        r = t5.row(src_label, "Setup")
+        series.append({"name": site_label, "values": [f2(r[col]) for col, _ in TB_CRASH_EVENTS]})
+
+    # README 10-year table
+    t10 = find_table(readme, after="10-year rolling windows",
+                     header_has=["Cfg", "Avg CAGR", "Avg Sharpe", "Worst DD"], source="README.md")
+    ten_rows = []
+    for cfg, site_label, best in TB_TENYEAR:
+        r = t10.row(cfg, "Cfg")
+        row = {"cfg": cfg, "strategy": site_label, "avg": f2(r["Avg CAGR"]),
+               "worst": f2(r["Worst-window CAGR"]), "neg": f2(r["% windows <0"]),
+               "sharpe": f2(r["Avg Sharpe"]), "dd": f2(r["Worst DD"])}
+        if best:
+            row["best"] = True
+        ten_rows.append(row)
+
+    return {
+        "source": SOURCE_URL,
+        "headline": {"rows": headline_rows, "singlePath": single},
+        "table1_3x": {"note": TB_NOTES["table1_3x"], "rows": rows3},
+        "smaVsEma": sma_ema,
+        "signalSource": {"note": TB_NOTES["signalSource"], "rows": sig_rows},
+        "crash": {"events": [s for _, s in TB_CRASH_EVENTS], "series": series},
+        "tenYear": {"note": TB_NOTES["tenYear"], "rows": ten_rows},
+        "negative": [dict(x) for x in TB_NEGATIVE],
+        "oos": build_oos(),
+    }
+
+
+# ---------------------------------------------------------------------------
+# lowrisk.json
+# ---------------------------------------------------------------------------
+
+LR_SCREEN = "backtest/low_risk_screen_output.md"
+LR_SHARPE = "backtest/sharpe_improvement_screen_output.md"
+LR_FIRE = "docs/fire-handoff/FIRE_research_handoff.md"
+
+# (section heading in low_risk_screen_output.md, source label, site label, best)
+LR_GLOBAL = [
+    ("VT buy & hold", "VT 買進持有", False),
+    ("60/40 VT / total bond", "60/40 VT / 總體債", False),
+    ("G1 VT own band (SMA200 ±2.5 ATR) → cash", "G1 VT 自身帶 → 現金", False),
+    ("G2 VT own band → bonds (gated)", "G2 VT 自身帶 → 美債（動能閘）", True),
+    ("G3 VT 10-month SMA (monthly) → cash", "G3 VT 10 個月均線 → 現金", False),
+    ("G4 D signal → VT, out → bonds (gated)", "G4 D 訊號 → VT，出場 → 美債", False),
+    ("G5 GEM dual momentum (US / intl / bonds)", "G5 GEM 雙動能（月）", False),
+    ("G6 50% G2 + 50% GEM", "G6 50% G2 + 50% GEM", False),
+]
+LR_US = [
+    ("S&P 500 buy & hold", "S&P 500 買進持有", False, "US-focused"),
+    ("60/40 S&P / total bond", "60/40 S&P / 總體債", False, "US-focused"),
+    ("U1 D signal → S&P 1x, out → cash", "U1 D 訊號 → S&P 1×，出場 → 現金", False, "US-focused"),
+    ("U2 D signal → S&P 1x, out → bonds (gated)", "U2 D 訊號 → S&P 1×，出場 → 美債（動能閘）", True, "US-focused"),
+    ("U3 S&P own band (single signal, no stop) → cash", "U3 S&P 自身帶（不停損）→ 現金", False, "US-focused"),
+    ("U4 D signal → S&P vol-target 12% → cash", "U4 D 訊號 → S&P 波動率目標 12%", False, "US-focused"),
+    ("U5 D signal → NDX 1x, out → cash", "U5 D 訊號 → NDX 1×，出場 → 現金", False, "US-focused"),
+    ("U6 ⅓ D (3x prod.) + ⅔ bonds (gated)", "U6 ⅓ D（3×）+ ⅔ 美債（動能閘）", False, "US-focused"),
+    ("D signal → S&P 2x, out → cash", "D 訊號 → S&P 2×（不採用）", False, "Rejected variants"),
+]
+# picks: key, site name, rule (static), section, source label, best, bench
+LR_PICKS = [
+    ("U2", "U2 美股版", "D 訊號 → S&P 500 1×；出場 → 動能閘中期美債",
+     "US-focused", "U2 D signal → S&P 1x, out → bonds (gated)", True, False),
+    ("G2", "G2 全球版", "VT 自身 SMA200 ±2.5·ATR 帶，不停損；出場 → 動能閘中期美債",
+     "Global", "G2 VT own band → bonds (gated)", True, False),
+    ("X1", "X1 混合", "50% U1（D 訊號 → S&P，出場放現金）+ 50% G2",
+     "Cross", "X1 50% U1 (US) + 50% G2 (global)", False, False),
+    ("VT", "VT 買進持有", "對照組", "Global", "VT buy & hold", False, True),
+    ("6040", "60/40（VT / 總體債）", "對照組", "Global", "60/40 VT / total bond", False, True),
+    ("SPX", "S&P 500 買進持有", "對照組", "US-focused", "S&P 500 buy & hold", False, True),
+]
+# rejected VT variants: source label, site label, verdict (static prose)
+LR_REJECTED = [
+    ("VT own band + 8% VT stop → bonds (gated)", "VT 帶 + 8% VT 移動停損 → 美債",
+     "2008 年前最好（Sharpe 1.29），之後最差"),
+    ("VT own band + 6% VT stop → cash", "VT 帶 + 6% VT 停損 → 現金", "一般的回檔就被洗出場"),
+    ("Dual VT & S&P band → cash", "VT 與 S&P 雙訊號帶", "比較慢，沒有比較好"),
+]
+# FIRE table rows: (source strategy, source spend cell, site label, annualSpend)
+LR_FIRE_ROWS = [
+    ("VT", "50萬", "VT 買進持有", 500000),
+    ("60/40", "50萬", "60/40", 500000),
+    ("A1", "50萬", "U1（D 訊號 → S&P）", 500000),
+    ("VTATR_bond", "50萬", "G2（VT 帶 → 美債）", 500000),
+    ("VT", "100萬", "VT 買進持有", 1000000),
+    ("A1", "100萬", "U1", 1000000),
+    ("VTATR_bond", "100萬", "G2", 1000000),
+]
+# signal tweaks: site label, [source rows], verdict (static prose)
+LR_TWEAKS = [
+    ("VIX > 30 / > 35 時出場", ["D + exit while VIX > 30", "D + exit while VIX > 35"], "list",
+     "較差 / 持平：VIX 飆高時，趨勢規則或停損通常已經出場"),
+    ("VIX > 30 時降到 1.5×", ["D, gear down to 1.5x while VIX > 30"], "list", "較差"),
+    ("多週期均線組合（SMA 150/200/250 等）",
+     ["Lookback ensemble SMA(150, 200, 250) + stop", "Lookback ensemble SMA(100, 150, 200, 250) + stop"],
+     "range", "較差：底部震盪時部分進場反覆虧損"),
+    ("信用利差濾網（Baa−10y 63 日擴大 50bp）", ["D + exit while Baa spread +50bp/63d"], "list",
+     "持平：最差 10 年視窗略改善，但不值得多一個資料來源"),
+]
+# bond sleeve rows (section 2): source label, site label, best
+LR_SLEEVE = [
+    ("D — production", "D：生產版（出場放現金）", False),
+    ("D, out-of-market → long Treasuries", "D，出場 → 長天期美債", False),
+    ("D, out-of-market → Treasuries if 126d mom > 0", "D，出場 → 美債（126 日動能 > 0 才持有）", False),
+    ("80% [D, out→T mom] + 20% Treasuries 2x mom (candidate)",
+     "80% [D，出場 → 美債動能閘] + 20% 2× 美債（動能閘）", True),
+    ("70% [D, out→T mom] + 30% Treasuries 2x mom", "70% [同上] + 30% 2× 美債（動能閘）", False),
+]
+
+
+def _screen_table(text: str, section: str) -> Table:
+    return find_table(text, after=f"## {section}", header_has=["Strategy", "CAGR %", "Sharpe"],
+                      source=LR_SCREEN)
+
+
+def _screen_row(rec: dict, label: str, best: bool) -> dict:
+    row = {
+        "strategy": label,
+        "cagr": rnd(num(rec["CAGR %"]), 1),
+        "sharpe": f2(rec["Sharpe"]),
+        "maxdd": rnd(num(rec["MaxDD %"]), 0),
+        "y2008": rnd(num(rec["2008 %"]), 0),
+        "y2022": rnd(num(rec["2022 %"]), 0),
+        "worst10y": rnd(num(rec["Worst 10y CAGR %"]), 1),
+        "oos": {
+            "cagr": rnd(num(rec["2008+ CAGR %"]), 1),
+            "sharpe": f2(rec["2008+ Sharpe"]),
+            "maxdd": float(rnd(num(rec["2008+ MaxDD %"]), 0)),
+        },
+    }
+    if best:
+        row["best"] = True
+    return row
+
+
+def _fmt_pct(d: Decimal, places: int = 1) -> str:
+    return f"{rnd(d, places):.{places}f}%"
+
+
+def build_lowrisk() -> dict:
+    text = read(LR_SCREEN)
+    sections = {s: _screen_table(text, s)
+                for s in ("Global", "US-focused", "Cross", "Rejected variants")}
+
+    picks = []
+    for key, name, rule, sec, label, best, bench in LR_PICKS:
+        r = sections[sec].row(label, "Strategy")
+        picks.append({
+            "key": key, "name": name, "rule": rule,
+            "full": {"cagr": rnd(num(r["CAGR %"]), 1), "sharpe": f2(r["Sharpe"]),
+                     "maxdd": rnd(num(r["MaxDD %"]), 0)},
+            "oos": {"cagr": rnd(num(r["2008+ CAGR %"]), 1), "sharpe": f2(r["2008+ Sharpe"]),
+                    "maxdd": rnd(num(r["2008+ MaxDD %"]), 0)},
+            "best": best, "bench": bench,
+        })
+
+    glob = [_screen_row(sections["Global"].row(src, "Strategy"), site, best)
+            for src, site, best in LR_GLOBAL]
+    us = [_screen_row(sections[sec].row(src, "Strategy"), site, best)
+          for src, site, best, sec in LR_US]
+
+    rejected = []
+    for src, site, verdict in LR_REJECTED:
+        r = sections["Rejected variants"].row(src, "Strategy")
+        rejected.append({
+            "variant": site, "sharpe": f2(r["Sharpe"]),
+            "oos": f"{_fmt_pct(num(r['2008+ CAGR %']))} / {num(r['2008+ Sharpe']):.2f}",
+            "verdict": verdict,
+        })
+
+    ft = find_table(read(LR_FIRE), header_has=["策略", "年開銷", "曾跌破 2000 萬（實質）", "累計稅中位"],
+                    source=LR_FIRE)
+    fire = []
+    for src, spend, site, annual in LR_FIRE_ROWS:
+        r = ft.find(**{"策略": src, "年開銷": spend})
+        fire.append({
+            "strategy": site, "annualSpend": annual,
+            "pBelow20m": rnd(num(r["曾跌破 2000 萬（實質）"]) / 100, 2),
+            "worstDd": rnd(num(r["最大回撤最差"]), 0),
+            "median20yReal": wan(r["20 年後實質中位"]),
+            "taxMedian": wan(r["累計稅中位"]),
+        })
+
+    stext = read(LR_SHARPE)
+    tw = find_table(stext, after="## 1. Signal tweaks", header_has=["Strategy", "CAGR", "Sharpe"],
+                    source=LR_SHARPE)
+    tweaks = []
+    for site, srcs, mode, verdict in LR_TWEAKS:
+        recs = [tw.row(s, "Strategy") for s in srcs]
+        sh = sorted(num(r["Sharpe"]) for r in recs) if mode == "range" else [num(r["Sharpe"]) for r in recs]
+        cg = sorted(num(r["CAGR"]) for r in recs) if mode == "range" else [num(r["CAGR"]) for r in recs]
+        if mode == "range" and len(recs) > 1:
+            sharpe_s = f"{sh[0]:.2f}–{sh[-1]:.2f}"
+            cagr_s = f"{rnd(cg[0], 1):.1f}–{_fmt_pct(cg[-1])}"
+        else:
+            sharpe_s = " / ".join(f"{x:.2f}" for x in sh)
+            cagr_s = " / ".join(_fmt_pct(x) for x in cg)
+        tweaks.append({"tweak": site, "sharpe": sharpe_s, "cagr": cagr_s, "verdict": verdict})
+
+    sl = find_table(stext, after="## 2. Bonds", header_has=["Strategy", "CAGR", "Sharpe", "10y avg Sharpe"],
+                    source=LR_SHARPE)
+    sleeve = []
+    for src, site, best in LR_SLEEVE:
+        r = sl.row(src, "Strategy")
+        row = {"variant": site, "cagr": rnd(num(r["CAGR"]), 1), "sharpe": f2(r["Sharpe"]),
+               "maxdd": rnd(num(r["MaxDD"]), 0), "rolling10ySharpe": f2(r["10y avg Sharpe"]),
+               "y2022": rnd(num(r["2022"]), 0)}
+        if best:
+            row["best"] = True
+        sleeve.append(row)
+
+    return {
+        "source": SOURCE_URL,
+        "picks": picks,
+        "global": glob,
+        "us": us,
+        "rejectedVt": rejected,
+        "fire": fire,
+        "tweaks": tweaks,
+        "sleeve": sleeve,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Envelope / CLI
+# ---------------------------------------------------------------------------
+
+DATASETS = {"tradebot": build_tradebot, "lowrisk": build_lowrisk}
+
+
+def git_commit() -> str:
+    try:
+        out = subprocess.run(["git", "rev-parse", "HEAD"], cwd=REPO_ROOT, capture_output=True,
+                             text=True, timeout=10)
+        sha = out.stdout.strip()
+        if out.returncode == 0 and re.fullmatch(r"[0-9a-f]{40}", sha):
+            return sha
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return os.environ.get("GITHUB_SHA") or "unknown"
+
+
+def envelope(name: str, data: dict, commit: str, generated_at: str) -> dict:
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "name": name,
+        "source": {"repo": REPO_SLUG, "commit": commit, "generated_at": generated_at},
+        "data": data,
+    }
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    ap.add_argument("--out", required=True, type=Path, help="output directory")
+    args = ap.parse_args(argv)
+
+    commit = git_commit()
+    generated_at = datetime.now(timezone.utc).replace(microsecond=0).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    built = {}
+    failed = []
+    for name, fn in DATASETS.items():
+        try:
+            built[name] = fn()
+        except ExportError as e:
+            failed.append(name)
+            print(f"error: {name}: {e}", file=sys.stderr)
+
+    args.out.mkdir(parents=True, exist_ok=True)
+    for name, data in built.items():
+        path = args.out / f"{name}.json"
+        path.write_text(json.dumps(envelope(name, data, commit, generated_at), ensure_ascii=False,
+                                   indent=2) + "\n", encoding="utf-8")
+        print(f"wrote {path}")
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
