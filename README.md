@@ -3,6 +3,8 @@
 ### **Project Overview**
 This project is an automated trading monitor system designed for long-term investors tracking 3x leveraged ETFs like TQQQ. It layers a **200-Day SMA + ATR trend signal**, **dual-signal agreement** (the NASDAQ-100 and S&P 500 must concur), a **trailing stop** for crash protection, and an **A2 staged exit** (sell 2/3 on exit, hold 1/3 up to 20 trading days) into a single daily recommendation — aiming to compound through bull markets while exiting defensively before systemic drawdowns. See [How It Works](#how-it-works) for the mechanics.
 
+> **Interactive report & charts (中文圖文版):** [jerry0815.github.io/trade-bot/](https://jerry0815.github.io/trade-bot/) — auto-synced from this repository.
+
 ---
 
 ## TL;DR
