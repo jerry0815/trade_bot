@@ -3,11 +3,12 @@
 
     python scripts/export_site_data.py --out <dir>
 
-Writes two envelope files into <dir> (schema v1, see the website repo's
+Writes three envelope files into <dir> (schema v1, see the website repo's
 DATA_CONTRACT.md):
 
-* ``tradebot.json`` -> ``src/data/tradebot.json`` on the site
-* ``lowrisk.json``  -> ``src/data/lowrisk.json`` on the site
+* ``tradebot.json``       -> ``src/data/tradebot.json`` on the site
+* ``lowrisk.json``        -> ``src/data/lowrisk.json`` on the site
+* ``risk_dashboard.json`` -> ``src/data/risk_dashboard.json`` on the site
 
 The numbers are read from committed, generated outputs and the docs tables
 they are copied into (``backtest/*_output.md``, ``README.md``,
@@ -227,6 +228,8 @@ TB_NEGATIVE = [
      "result": "上限越高 Calmar / Sharpe 單調變差", "verdict": "否定"},
     {"idea": "Velocity stop（固定視窗停損）",
      "result": "崩盤保護相當或更好，但報酬成本高 3–6 倍且交易更多", "verdict": "不採用"},
+    {"idea": "14 種替代停損（提前解鎖／ATR 停損／冷卻降檔）",
+     "result": "提前解鎖在 2000 死貓跳全破防（−85%～−90%）；ATR 與降檔不穩", "verdict": "不採用"},
 ]
 
 # README "Backtest Results — Final Decision" table: source label -> site label
@@ -664,10 +667,371 @@ def build_lowrisk() -> dict:
 
 
 # ---------------------------------------------------------------------------
+# risk_dashboard.json
+# ---------------------------------------------------------------------------
+
+RD_OUTPUT = "backtest/risk_dashboard_output.md"
+RD_BOOT = "backtest/bootstrap_tail_risk_output.md"
+RD_STOP = "backtest/stop_alternatives_screen_output.md"
+
+RD_SUMMARY_ROWS = [
+    ("D+A2 3x (tax-adv flagship)", "D+A2 3×（免稅主力）", True, False),
+    ("D 3x (pre-A2)", "D 3×（不含分批出場）", False, False),
+    ("C+A2 3x (taxable, pre-tax)", "C+A2 3×（應稅・稅前）", False, False),
+    ("C+A2 3x (taxable, after-tax)", "C+A2 3×（應稅・稅後）", False, False),
+    ("D+A2 2.5x (50%TQQQ+50%QLD)", "D+A2 2.5×（半 TQQQ + 半 QLD）", True, False),
+    ("D+A2 2x (QLD tier)", "D+A2 2×（QLD）", True, False),
+    ("D+A2 1x (^NDX)", "D+A2 1×（NDX）", False, False),
+    ("D 1x (^GSPC low-risk, cash)", "D 1×（S&P 500 低風險）", False, False),
+    ("BH 1x (^NDX)", "買進持有 1×（NDX）", False, True),
+    ("BH 1x (^GSPC)", "買進持有 1×（S&P 500）", False, True),
+    ("BH 3x (TQQQ)", "買進持有 3×（TQQQ）", False, True),
+]
+
+RD_EPISODE_NOTES = {
+    "1987-10-05": "1987 股災 + 1990 波灣衰退",
+    "2000-07-17": "2000 網路泡沫（停損救回大半）",
+    "2004-01-16": "無股災高波動橫盤慢熬 + 2008",
+    "1992-01-15": "1992 科技股修正",
+    "2024-07-10": "2024–2026 震盪／關稅／雙巴（進行中）",
+    "2020-02-19": "COVID 閃崩（21 日內 −49.1%）",
+    "2021-11-19": "2022 升息熊市",
+}
+
+RD_ERAS = [
+    ("1986-2009", "1986–2009（含 87/00/08 股災）"),
+    ("2003-2026", "2003–2026（網路泡沫後）"),
+    ("2010-2026", "2010–2026（TQQQ 上市後）"),
+    ("2020-2026", "2020–2026（高利率與 V 轉震盪）"),
+]
+
+RD_ERA_STRATS = [
+    ("D+A2 3x (tax-adv flagship)", "d3x"),
+    ("C+A2 3x (taxable, pre-tax)", "c3x"),
+    ("D+A2 2x (QLD tier)", "d2x"),
+    ("BH 1x (^NDX)", "bhNdx"),
+]
+
+RD_BOOT_ROWS = [
+    ("D+A2 3x (tax-adv flagship)", "D+A2 3×（免稅主力）", False),
+    ("C+A2 3x (taxable, pre-tax)", "C+A2 3×（應稅・稅前）", False),
+    ("C+A2 3x (taxable, after-tax)", "C+A2 3×（應稅・稅後）", False),
+    ("D+A2 2x (QLD tier)", "D+A2 2×（QLD）", True),
+]
+
+RD_FRAGILITY_ROWS = [
+    ("Stop 6% / 60d", "6% / 60 日", False),
+    ("Stop 7% / 60d", "7% / 60 日", False),
+    ("Stop 8% / 60d (prod)", "8% / 60 日（現行）", True),
+    ("Stop 9% / 60d", "9% / 60 日", False),
+    ("Stop 10% / 60d", "10% / 60 日", False),
+    ("Stop 8% / 20d", "8% / 20 日", False),
+    ("Stop 8% / 40d", "8% / 40 日", False),
+    ("Stop 8% / 90d", "8% / 90 日", False),
+]
+
+RD_BLEND_ROWS = [
+    ("50/50 D+A2 & C+A2 (3.0x, pre-tax)", "50/50 D+A2 & C+A2（3×，稅前）", True),
+    ("50/50 D(tax-adv) + C(taxable after-tax) (3.0x)", "50/50 免稅 D + 應稅 C 稅後（3×）", False),
+    ("50/50 D(tax-adv) + C(taxable after-tax) (2.5x)", "50/50 免稅 D + 應稅 C 稅後（2.5×）", True),
+    ("50/50 D(tax-adv) + C(taxable after-tax) (2.0x)", "50/50 免稅 D + 應稅 C 稅後（2×）", False),
+    ("50/50 D+A2 & C+A2 (2.0x, pre-tax)", "50/50 D+A2 & C+A2（2×，稅前）", True),
+]
+
+RD_STOP_ALT_ROWS = [
+    ("Baseline D+A2 (8%/60d)", "基準：D+A2（8% / 60 日）", "基準（回撤控制高原）", True),
+    ("Baseline C+A2 (No Stop)", "基準：C+A2（無停損）", "抗 V 轉，但回撤極深", False),
+    ("H1a: 8%/60d + Reclaim Peak (min10)", "提前解鎖：站回前高", "2000 死貓跳破防", False),
+    ("H1c: 8%/60d + Reclaim SMA50 (min10)", "提前解鎖：站回 50 日均線", "2000 死貓跳破防", False),
+    ("H2a: Chandelier 5xATR / 60d", "波動停損：Chandelier 5×ATR", "過度交易、報酬下滑", False),
+    ("H2b: Chandelier 6xATR / 60d", "波動停損：Chandelier 6×ATR", "漏掉 2000 崩盤", False),
+    ("H3a: 8%/60d Gear->1x (1/3) in CD", "冷卻期降檔至 1×", "鄰域不穩、水下 11.9 年", False),
+]
+
+
+def _slash_nums(cell: str, count: int) -> list[float]:
+    parts = [p.strip() for p in clean_cell(cell).split("/")]
+    if len(parts) != count:
+        raise ExportError(f"expected {count} slash-separated numbers in {cell!r}")
+    out = []
+    for p in parts:
+        p = p.rstrip("yY")
+        out.append(f2(p))
+    return out
+
+
+def _yrs(cell: str) -> float:
+    m = re.search(r"([+-]?\d+(?:\.\d+)?)y", clean_cell(cell))
+    if not m:
+        raise ExportError(f"years value not found in {cell!r}")
+    return float(m.group(1))
+
+
+def _cvar_pair(cell: str) -> tuple[float, float]:
+    m = re.search(r"([−-]?[\d.]+)%\s*\(([−-]?[\d.]+)%\)", clean_cell(cell))
+    if not m:
+        raise ExportError(f"CVaR pair not found in {cell!r}")
+    return f2(m.group(1)), f2(m.group(2))
+
+
+def build_risk_dashboard() -> dict:
+    rd = read(RD_OUTPUT)
+    boot = read(RD_BOOT)
+    stop = read(RD_STOP)
+
+    # Meta range
+    m_rng = re.search(r"(\d{4}-\d{2}-\d{2})\s*->\s*(\d{4}-\d{2}-\d{2})", rd)
+    if not m_rng:
+        raise ExportError(f"{RD_OUTPUT}: date range not found in header")
+    start_date, end_date = m_rng.groups()
+
+    m_boot = re.search(r"([\d,]+)\s+synthetic\s+(\d+)-year\s+paths", boot)
+    m_blk = re.search(r"expected block length\*\*:\s*(\d+)\s+trading days", boot)
+    if not (m_boot and m_blk):
+        raise ExportError(f"{RD_BOOT}: bootstrap metadata not found")
+
+    # Section 1: Full-history 4-dimension summary
+    t1 = find_table(rd, after="## 1. Full-History", header_has=["Strategy", "CAGR", "UI"], source=RD_OUTPUT)
+    summary = []
+    for src_label, site_label, best, bench in RD_SUMMARY_ROWS:
+        r = t1.row(src_label, "Strategy")
+        sh_rf0, sh_ex = _slash_nums(r["Sharpe (rf=0 / ex)"], 2)
+        upi_rf0, upi_ex = _slash_nums(r["UPI (rf=0 / ex)"], 2)
+        cer_g2, cer_g3 = _slash_nums(r["CER g=2 / g=3"], 2)
+        dd30, dd50 = _slash_nums(r["DD>=30% / >=50%"], 2)
+        loss5y, p5_5y = _slash_nums(r["5y Loss% / P5"], 2)
+        cvar21, worst21 = _cvar_pair(r["21d CVaR5% (Worst)"])
+        row = {
+            "label": site_label,
+            "cagr": f2(r["CAGR"]),
+            "vol": f2(r["Vol"]),
+            "sharpeRf0": sh_rf0,
+            "sharpeEx": sh_ex,
+            "maxdd": f2(r["MaxDD"]),
+            "calmar": f2(r["Calmar"]),
+            "ui": f2(r["UI"]),
+            "upiRf0": upi_rf0,
+            "upiEx": upi_ex,
+            "cerG2": cer_g2,
+            "cerG3": cer_g3,
+            "maxUw": _yrs(r["MaxUW"]),
+            "dd30": dd30,
+            "dd50": dd50,
+            "mdd5yMed": f2(r["5y MDD Med"]),
+            "loss5y": loss5y,
+            "p5Cagr5y": p5_5y,
+            "cvar21d": cvar21,
+            "worst21d": worst21,
+            "daysLt10": i0(r["Days<-10%"]),
+        }
+        if best:
+            row["best"] = True
+        if bench:
+            row["bench"] = True
+        summary.append(row)
+
+    # Section 2A: D+A2 3x Top-7 underwater episodes
+    t_ep = find_table(rd, after="### D+A2 3x (tax-adv flagship)",
+                      header_has=["Depth", "Peak", "Trough", "Recovery", "Underwater"], source=RD_OUTPUT)
+    episodes = []
+    for r in t_ep.records():
+        peak = r["Peak"]
+        recov = r["Recovery"]
+        episodes.append({
+            "rank": r["#"],
+            "depth": f2(r["Depth"]),
+            "peak": peak,
+            "trough": r["Trough"],
+            "recovery": "尚未創高" if recov.upper() == "UNRECOVERED" else recov,
+            "years": _yrs(r["Underwater"]),
+            "unrecovered": recov.upper() == "UNRECOVERED",
+            "note": RD_EPISODE_NOTES.get(peak, ""),
+        })
+
+    # Section 4: Era decomposition
+    eras = []
+    for anchor, label in RD_ERAS:
+        te = find_table(rd, after=f"### {anchor}", header_has=["Strategy", "CAGR", "UI"], source=RD_OUTPUT)
+        entry = {"era": label}
+        for src_label, key in RD_ERA_STRATS:
+            r = te.row(src_label, "Strategy")
+            _, upi_ex = _slash_nums(r["UPI (rf=0 / ex)"], 2)
+            entry[key] = {
+                "cagr": f2(r["CAGR"]),
+                "maxdd": f2(r["MaxDD"]),
+                "ui": f2(r["UI"]),
+                "upiEx": upi_ex,
+                "mdd5yMed": f2(r["5y MDD Med"]),
+            }
+        eras.append(entry)
+
+    # Section 5: Trailing-stop parameter fragility
+    t_fr = find_table(rd, after="## 5. Trailing-Stop Parameter Fragility",
+                      header_has=["Variant", "CAGR", "MaxDD", "UI"], source=RD_OUTPUT)
+    stop_fragility = []
+    for src_label, site_label, best in RD_FRAGILITY_ROWS:
+        r = t_fr.row(src_label, "Variant")
+        _, upi_ex = _slash_nums(r["UPI (rf=0 / ex)"], 2)
+        row = {
+            "variant": site_label,
+            "cagr": f2(r["CAGR"]),
+            "maxdd": f2(r["MaxDD"]),
+            "ui": f2(r["UI"]),
+            "upiEx": upi_ex,
+            "maxUw": _yrs(r["MaxUW"]),
+        }
+        if best:
+            row["best"] = True
+        stop_fragility.append(row)
+
+    # Section 6: Whipsaw stats + Recent calendar years (2018-2026)
+    m_wd = re.search(r"\*\*D\+A2 3x\*\*:.*?(\d+)/(\d+)\s*\(([\d.]+)%\)\s*whipsaw years", rd)
+    m_wc = re.search(r"\*\*C\+A2 3x.*?\*\*:.*?(\d+)/(\d+)\s*\(([\d.]+)%\)\s*whipsaw years", rd)
+    if not (m_wd and m_wc):
+        raise ExportError(f"{RD_OUTPUT}: whipsaw year counts not found")
+    whipsaw = {
+        "d3xYears": int(m_wd.group(1)), "totalYears": int(m_wd.group(2)), "d3xPct": float(m_wd.group(3)),
+        "c3xYears": int(m_wc.group(1)), "c3xPct": float(m_wc.group(3)),
+    }
+    t_yr = find_table(rd, after="### Recent Calendar Years",
+                      header_has=["Year", "D+A2 3x", "BH ^NDX 1x"], source=RD_OUTPUT)
+    recent_years = [
+        {
+            "year": int(r["Year"]),
+            "d3x": f2(r["D+A2 3x"]),
+            "c3x": f2(r["C+A2 3x (pre-tax)"]),
+            "d2x": f2(r["D+A2 2x"]),
+            "bhNdx": f2(r["BH ^NDX 1x"]),
+            "bhGspc": f2(r["BH ^GSPC 1x"]),
+        }
+        for r in t_yr.records()
+    ]
+
+    # Section 7A: Kelly / CRRA leverage frontier
+    t_kel = find_table(rd, after="### 7A. Empirical Kelly",
+                       header_has=["Leverage", "Hist CAGR", "CER g=2", "5% BR CAGR"], source=RD_OUTPUT)
+    kelly = [
+        {
+            "lev": float(clean_cell(r["Leverage"]).rstrip("xX")),
+            "cagr": f2(r["Hist CAGR"]),
+            "maxdd": f2(r["MaxDD"]),
+            "ui": f2(r["UI"]),
+            "upiEx": f2(r["UPI (ex)"]),
+            "cerG2": f2(r["CER g=2"]),
+            "cerG3": f2(r["CER g=3"]),
+            "cagr5br": f2(r["5% BR CAGR"]),
+            "upi5br": f2(r["5% BR UPI (ex)"]),
+        }
+        for r in t_kel.records()
+    ]
+
+    # Section 7B: 50/50 D/C blends
+    t_bl = find_table(rd, after="### 7B. Model-Diversified",
+                      header_has=["Portfolio Blend", "CAGR", "MaxDD", "2020-26 CAGR"], source=RD_OUTPUT)
+    blends = []
+    for src_label, site_label, best in RD_BLEND_ROWS:
+        r = t_bl.row(src_label, "Portfolio Blend")
+        cer_g2, cer_g3 = _slash_nums(r["CER g=2 / g=3"], 2)
+        row = {
+            "label": site_label,
+            "cagr": f2(r["CAGR"]),
+            "sharpeEx": f2(r["Sharpe (ex)"]),
+            "maxdd": f2(r["MaxDD"]),
+            "ui": f2(r["UI"]),
+            "upiEx": f2(r["UPI (ex)"]),
+            "maxUw": _yrs(r["MaxUW"]),
+            "p5Cagr5y": f2(r["5y P5"]),
+            "cerG2": cer_g2,
+            "cerG3": cer_g3,
+            "cagr2026": f2(r["2020-26 CAGR"]),
+        }
+        if best:
+            row["best"] = True
+        blends.append(row)
+
+    # Bootstrap tail risk
+    t_bt = find_table(boot, after="## Summary Distribution",
+                      header_has=["Strategy", "Actual MDD", "Sim UI P50 / P95"], source=RD_BOOT)
+    bootstrap = []
+    for src_label, site_label, best in RD_BOOT_ROWS:
+        r = t_bt.row(src_label, "Strategy")
+        mdd_p50, mdd_p10, mdd_p5, mdd_worst = _slash_nums(r["Sim MDD P50 / P10 / P5 / Worst"], 4)
+        p70, p80 = _slash_nums(r["P(MDD < -70%) / P(< -80%)"], 2)
+        ui_p50, ui_p95 = _slash_nums(r["Sim UI P50 / P95"], 2)
+        uw_p50, uw_p95 = _slash_nums(r["Sim MaxUW P50 / P95"], 2)
+        twr_p5, twr_p50, twr_p95 = _slash_nums(r["Sim TWR P5 / P50 / P95"], 3)
+        row = {
+            "label": site_label,
+            "actualMdd": f2(r["Actual MDD"]),
+            "simMddP50": mdd_p50,
+            "simMddP10": mdd_p10,
+            "simMddP5": mdd_p5,
+            "simMddWorst": mdd_worst,
+            "pBelow70": p70,
+            "pBelow80": p80,
+            "simUiP50": ui_p50,
+            "simUiP95": ui_p95,
+            "simUwP50": uw_p50,
+            "simUwP95": uw_p95,
+            "simTwrP5": twr_p5,
+            "simTwrP50": twr_p50,
+            "simTwrP95": twr_p95,
+        }
+        if best:
+            row["best"] = True
+        bootstrap.append(row)
+
+    # Stop alternatives screen
+    t_st = find_table(stop, after="## 1. Single-Rule Stop Alternatives",
+                      header_has=["Candidate", "CAGR", "MaxDD", "86-09 / 10-26 / 20-26"], source=RD_STOP)
+    stop_screen = []
+    for src_label, site_label, verdict, best in RD_STOP_ALT_ROWS:
+        r = t_st.row(src_label, "Candidate")
+        _, _, c2026 = _slash_nums(r["86-09 / 10-26 / 20-26"], 3)
+        row = {
+            "label": site_label,
+            "cagr": f2(r["CAGR"]),
+            "maxdd": f2(r["MaxDD"]),
+            "ui": f2(r["UI"]),
+            "maxUw": _yrs(r["MaxUW"]),
+            "cagr2026": c2026,
+            "verdict": verdict,
+        }
+        if best:
+            row["best"] = True
+        stop_screen.append(row)
+
+    return {
+        "source": SOURCE_URL,
+        "meta": {
+            "startDate": start_date,
+            "endDate": end_date,
+            "bootstrapPaths": int(m_boot.group(1).replace(",", "")),
+            "bootstrapHorizon": int(m_boot.group(2)),
+            "blockDays": int(m_blk.group(1)),
+        },
+        "summary": summary,
+        "episodes": episodes,
+        "eras": eras,
+        "whipsaw": whipsaw,
+        "recentYears": recent_years,
+        "stopFragility": stop_fragility,
+        "bootstrap": bootstrap,
+        "kelly": kelly,
+        "blends": blends,
+        "stopScreen": stop_screen,
+    }
+
+
+# ---------------------------------------------------------------------------
 # Envelope / CLI
 # ---------------------------------------------------------------------------
 
-DATASETS = {"tradebot": build_tradebot, "lowrisk": build_lowrisk}
+DATASETS = {
+    "tradebot": build_tradebot,
+    "lowrisk": build_lowrisk,
+    "risk_dashboard": build_risk_dashboard,
+}
 
 
 def git_commit() -> str:
