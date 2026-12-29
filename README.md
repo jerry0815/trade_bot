@@ -113,6 +113,23 @@ The same configs run over **10-year** windows instead of 26, which yields a much
 - **GSPC stop 8%/60d** — the crash-protection trailing stop (`^GSPC` = the S&P 500 index). While in a position, track the running peak of the **unleveraged** S&P 500 since entry; the day it closes **8% below that peak**, exit immediately, then block re-entry for a **60-trading-day cooldown**. Configs B and D add this stop; A and C do not — which is why B/D share the shallower drawdown floor (−65% worst vs −85%), since the stop, not the entry rule, sets the drawdown.
 - **Two takeaways:** (1) 3× leverage nearly doubles the index's CAGR (D 26.5% vs BH 13.6%) but is almost Sharpe-neutral (0.72 vs 0.67) — the payoff is more absolute return for a survivable drawdown, not a better risk-adjusted ratio. (2) D's worst-case drawdown (−65%) is actually *shallower* than buying and holding the raw index (−83%), because the trend rule + stop exit the dot-com and 2008 bears that a 1× hold rides all the way down.
 
+#### Multi-Dimensional Risk Profile (Beyond MaxDD)
+
+Single-point MaxDD and Calmar can mask recurring drawdowns, whipsaw drag, and recovery duration. Evaluating the live `D+A2` / `C+A2` configurations on the project's **revised 4-dimension risk dashboard** (1986–2026 continuous path, `python backtest/risk_dashboard.py`; full breakdown + Kelly/CRRA frontier + stop-alternatives screen + stationary bootstrap in [risk-dashboard-analysis](docs/risk-dashboard-analysis-2026-12.md)):
+
+| Configuration | CAGR | MaxDD | Ulcer Index | UPI (ex Rf) | CER ($\gamma=2 / 3$) | Max Underwater | Time ≤ −30% / −50% | 5y MDD Med | 5y Loss% / P5 | 21d CVaR 5% (Worst) |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **D+A2 3×** (tax-advantaged) | **22.5%** | −64.5% | 31.9% | 0.61 | **17.8%** / 12.1% | 6.0y | 41.3% / 10.4% | −50.5% | 7.0% / −3.8% | −27.1% (−49.1%) |
+| **C+A2 3×** (taxable, after-tax) | 20.8% | −86.2% | 54.0% | 0.33 | 13.9% / 5.5% | 13.9y | 65.5% / 52.8% | −61.3% | 11.2% / −7.8% | −31.7% (−69.1%) |
+| **D+A2 2.5×** (50% TQQQ + 50% QLD) | 21.1% | −55.1% | 26.2% | 0.69 | **17.8%** / 13.5% | 4.2y | 30.7% / 3.9% | −43.9% | 5.8% / −1.1% | −22.8% (−42.5%) |
+| **D+A2 2×** (QLD tier) | 18.9% | **−46.2%** | **20.8%** | **0.76** | 16.8% / **13.8%** | **3.5y** | **15.3% / 0.0%** | **−36.6%** | **4.4% / +1.1%** | **−18.5%** (−35.4%) |
+| *Benchmark* BH 1× (^NDX) | 13.3% | −83.0% | 36.7% | 0.28 | 9.9% / 5.8% | 16.5y | 33.3% / 26.8% | −32.9% | 12.4% / −7.5% | −15.4% (−37.4%) |
+
+- **−50% is normal for `D+A2 3×`, not a 2000-only outlier:** its 5-year rolling MDD median is **−50.5%** even in 2010–2026, with 41.3% of trading days at ≥30% below peak and 8/40 whipsaw years (negative while `^NDX 1×` rose — including 2025–2026).
+- **`C+A2 3×` avoids V-turn stop-outs** (2020–2026 CAGR 23.8% vs D+A2 8.7%) **at the cost of severe left-tail duration** (after-tax −86.2% MaxDD, 13.9y max underwater, 75% of bootstrap 26y paths dipping below −80%).
+- **No single-rule stop beats D's 8%/60d:** 15 alternative stop mechanisms (early unlock on peak/SMA50/EMA20, Chandelier ATR, cooldown gear-down — see [`stop_alternatives_screen.py`](backtest/stop_alternatives_screen.py)) all break down in the 2000 dead-cat bounce (−85% to −90% MaxDD) or fail plateau checks. Running **D+A2** (tax-advantaged) alongside **C+A2** (taxable) already provides zero-parameter stop diversification (`50/50` 3× pre-tax lifts CAGR to **23.7%** and 2020–2026 to **17.2%**).
+- **Leverage & utility sizing:** **3×** maximizes long-horizon wealth (≥10y, beating 2× in 94% of 10-year windows), while **2.5×** maximizes aggressive risk-adjusted utility (same $\text{CER}(\gamma=2) = 17.8\%$ as 3×, giving up only 0.9pp/yr at 5% borrow rates and 0.5pp/yr after tax on `C+A2`) and **2× (QLD)** eliminates −50% drawdowns entirely (0.0% of days, highest Martin Ratio 0.76).
+
 ---
 
 ## Low-Risk Variant — keep the signal, drop the leverage
@@ -159,6 +176,7 @@ Each strategy/feature has its own doc with the mechanics, its full result tables
 | **Staged exit (A2)** | On an exit sell 2/3, keep 1/3 for up to 20 trading days (buy back on re-entry): 10-yr avg C 26.3% → 27.2% after-tax, D 26.5% → 28.6% pre-tax, Sharpe +0.02–0.03; staged entry, B-class and day-20-neutral variants not better. | [staged-exit-analysis](docs/staged-exit-analysis-2026-12.md) |
 | **Sharpe-improvement screen** | No signal tweak (VIX, ensembles, credit spread) beats D; momentum-gated Treasuries while out + 20% 2× Treasuries lifts Sharpe 0.64 → 0.70 at 22% CAGR, MaxDD −65% → −55% (screen, pre-tax). | [sharpe-improvement-research](docs/sharpe-improvement-research-2026-12.md) |
 | **Low-risk / high-Sharpe** (unleveraged trend) | Keep the signal, drop the leverage. US: D signal → S&P 1×, out → momentum-gated Treasuries: 9.4% CAGR, Sharpe 0.88, MaxDD −14% (2008+: 8.1% / 0.77 / −14%). Global: VT's own SMA200 ±2.5 ATR band (no stop) → gated Treasuries: 8.8% / 0.82 / −17% vs VT B&H 7.8% / 0.51 / −57%. Stops and dual rules hurt on 1× VT. | [low-risk-sharpe-research](docs/low-risk-sharpe-research-2026-12.md) |
+| **Risk dashboard & tail-risk** (4-dimension framework) | Evaluates `D+A2`, `C+A2`, and `2×` QLD on 5y rolling MDD, Ulcer Index / Martin Ratio, recovery duration & whipsaw years, rolling 21d CVaR 5%, stop fragility, and 2,000-path stationary bootstrap (`backtest/risk_dashboard.py`, `backtest/bootstrap_tail_risk.py`). | [risk-dashboard-analysis](docs/risk-dashboard-analysis-2026-12.md) |
 | **Tax treatment** | After tax, the stop's return edge inverts for the dual pair (23.61% no-stop vs 19.82% with stop) — hence no stop in taxable accounts. | [tax-treatment](docs/strategies/tax-treatment.md) |
 | **Global equities** (MSCI World+EM → VT) | Strategy ranking holds on a global base — EMA 50/200 leads at every tier — at lower return levels than US tech (reconstruction cross-check). | [global-equities](docs/strategies/global-equities.md) |
 | **Options overlay** (negative result) | No overlay (covered call / collar / protective put) beats the bare trend rule once two backtest bugs are fixed (Calmar: Trend 0.35–0.47 vs all overlays ≤ 0.18; collar net-negative). Dropped; kept as a documented negative finding. | [options-overlay](docs/strategies/options-overlay.md) |

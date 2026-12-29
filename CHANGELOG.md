@@ -4,6 +4,41 @@ All notable changes to this project are documented here.
 
 ---
 
+## [2026-12-29] — Multi-dimensional risk dashboard, upgraded bootstrap, and data refresh
+
+- **Risk metrics framework**: added reusable [`backtest/risk_metrics.py`](backtest/risk_metrics.py)
+  (+ `tests/test_risk_metrics.py`) implementing the revised 4-dimension risk dashboard plus
+  risk-reward utility metrics:
+  1. Typical lived risk: rolling 1y/3y/5y/10y MDD & `DD vs Initial`, plus dual-view drawdowns
+     (strict ATH underwater cycles paired with 13 named local crash/sideways regimes so multi-year
+     underwater periods don't hide subsequent crashes like 2008 GFC).
+  2. Pain-duration efficiency: Ulcer Index, raw UPI and Martin Ratio `(CAGR − Rf) / UI` using
+     era-accurate cash yield, plus time-below-threshold (`≤ −20% / −30% / −50%`).
+  3. Endurance: max underwater duration, rolling 5-year loss probability / P5 CAGR, and whipsaw
+     years (calendar years with strategy < 0 while `^NDX 1×` > 0).
+  4. Short-term shock: rolling 21-trading-day CVaR 5% & worst 21d (avoiding calendar-month split
+     bias such as Feb–Mar 2020), calendar-month CVaR 5%, and extreme down-day counts (`< −10%`).
+  5. Risk-reward utility: empirical CRRA Certainty Equivalent Return (`crra_cer_annual_pct`),
+     Omega Ratio (`omega_ratio`), and monthly-rebalanced `blend_equity_curves`.
+- **Risk dashboard script**: added `backtest/risk_dashboard.py` (+ `backtest/risk_dashboard_output.md`)
+  covering live `D+A2 3×`, `C+A2 3×` (pre/after-tax), `2.5×`/`2×`/`1×` tiers, Buy & Hold benchmarks,
+  era splits (`1986–2009`, `2003–2026`, `2010–2026`, `2020–2026`), trailing-stop parameter fragility,
+  empirical Kelly/CRRA leverage frontier under historical vs constant 5% borrow rates, and 50/50 D/C blends.
+- **Stop-loss alternatives screen (negative finding)**: added `backtest/stop_alternatives_screen.py`
+  (+ `backtest/stop_alternatives_screen_output.md`) testing 15 lookahead-free stop alternatives
+  (early peak/SMA50/EMA20 unlock, Chandelier ATR stops, cooldown gear-down 1×/1.5×). All early-unlock
+  variants break down in the 2000 dead-cat bounce (−85% to −90% MaxDD); ATR and gear-down variants
+  either over-trade or fail parameter-plateau checks. Zero-parameter 50/50 D/C blending and 2.5×/2×
+  leverage sizing remain the robust alternatives.
+- **Bootstrap upgrade**: updated `backtest/bootstrap_tail_risk.py` (+ `backtest/bootstrap_tail_risk_output.md`)
+  from the legacy single-signal `SMATrendFollowing` config to the live production configs (`D+A2 3×`,
+  `C+A2 3×` pre/after-tax, `D+A2 2×`) and added Ulcer Index & Max Underwater synthetic distributions.
+- **Data**: refreshed `data/NDX.csv`, `data/GSPC.csv`, `data/VIX.csv` through `2026-12-28`
+  (excluding partial `2026-12-29` intraday bars).
+- **Docs**: added `docs/risk-dashboard-analysis-2026-12.md`; updated `docs/strategies/methodology.md`
+  and `README.md` with the 4-dimension risk framework, Kelly/CRRA sizing, and stop-screen findings.
+  Live `bot.py` unchanged.
+
 ## [2026-12-21] — Audit fixes, CI, and website data exporter
 
 - **Website exporter**: added `scripts/export_site_data.py` (+ `tests/test_export_site_data.py`)

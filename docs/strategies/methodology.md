@@ -23,3 +23,18 @@ All strategy results in the strategy docs are produced by rolling 26-year backte
 ## The overlapping-window caveat
 
 The rolling suites use monthly-stepped windows (typically 172–181 per table) that share nearly all their history with their neighbors, so the window count is much less independent evidence than the raw number suggests. Individual strategy docs restate this caveat where it matters most.
+
+## Standard Risk Evaluation Framework (4-Dimension Dashboard)
+
+Single-point MaxDD and Calmar Ratio can be dominated by one historical event (such as the 2000 dot-com crash) while hiding recurring medium-term pain, whipsaw years, or parameter fragility. When comparing new strategies or changes in this repo, evaluate them on the **revised 4-dimension risk dashboard** implemented in [`backtest/risk_metrics.py`](../../backtest/risk_metrics.py) and [`backtest/risk_dashboard.py`](../../backtest/risk_dashboard.py) (full findings in [risk-dashboard-analysis-2026-12.md](../risk-dashboard-analysis-2026-12.md)):
+
+1. **Typical lived risk** — rolling 5-year MDD median + rolling 5-year `DD vs Initial` (principal loss) + **dual-view Top-N drawdowns** (both strict ATH-to-ATH underwater cycles and local peak-to-trough declines across named crash/sideways regimes, because multi-year underwater stretches like 2000–2013 swallow subsequent crashes such as 2008 GFC in strict ATH mode).
+2. **Pain-duration efficiency** — Ulcer Index (RMS of daily percentage drawdowns) + **Martin Ratio** `(CAGR − Rf) / UI` (alongside raw `CAGR / UI`) + fraction of trading days spent at `DD ≤ −30%` and `≤ −50%`. Always inspect by **era split** (e.g. 1986–2009 vs 2010–2026 vs 2020–2026), because Ulcer Index's squared time integral is itself sensitive to one decade-long underwater event.
+3. **Endurance / holding limit** — longest recovery duration (max underwater years) + rolling 5-year loss probability and P5 annualized CAGR + **whipsaw years** (calendar years where the strategy loses money while unleveraged `^NDX` is positive).
+4. **Short-term extreme shock** — **rolling 21-trading-day CVaR 5%** and worst 21-day drop (immune to calendar-month boundary splits such as Feb 19–Mar 20, 2020), alongside calendar-month CVaR 5% and extreme single-day counts (`< −10%` / `< −15%`).
+
+Pair the dashboard with three structural & utility checks before adopting any change:
+- **Risk-reward utility (`crra_cer_annual_pct` & Kelly frontier)** — evaluate empirical 5-year CRRA Certainty Equivalent Return across risk-aversion tiers ($\gamma = 2$ aggressive vs $\gamma = 3$ rational long-term) and constant-rate borrow sensitivity (e.g. 5% BR) to verify marginal risk is compensated rather than sitting on the flat Kelly top.
+- **Parameter-plateau check** across neighboring thresholds (catching cliffs such as the `8% → 10%` stop drop-off or fragile cooldown gear-downs, as in [`backtest/stop_alternatives_screen.py`](../../backtest/stop_alternatives_screen.py)).
+- **Stationary-bootstrap tail simulation** ([`backtest/bootstrap_tail_risk.py`](../../backtest/bootstrap_tail_risk.py)) to inspect P5/P95 synthetic drawdown, Ulcer Index, and underwater duration under re-ordered historical regimes.
+
