@@ -29,8 +29,8 @@ def _load(out, name):
 
 
 def test_writes_exactly_the_envelopes(exported):
-    assert sorted(p.name for p in exported.iterdir()) == ["lowrisk.json", "tradebot.json"]
-    for name in ("tradebot", "lowrisk"):
+    assert sorted(p.name for p in exported.iterdir()) == ["lowrisk.json", "risk_dashboard.json", "tradebot.json"]
+    for name in ("tradebot", "lowrisk", "risk_dashboard"):
         env = _load(exported, name)
         assert env["schema_version"] == 1
         assert env["name"] == name
@@ -75,6 +75,25 @@ def test_lowrisk_key_values(exported):
     assert d["tweaks"][2]["cagr"] == "18.0–19.2%"
     cand = next(r for r in d["sleeve"] if r.get("best"))
     assert (cand["maxdd"], cand["rolling10ySharpe"]) == (-55, 0.8)
+
+
+def test_risk_dashboard_key_values(exported):
+    d = _load(exported, "risk_dashboard")["data"]
+    assert d["meta"]["startDate"] == "1986-04-29"
+    assert d["meta"]["endDate"] == "2026-12-28"
+    assert d["meta"]["bootstrapPaths"] == 2000
+    d3 = d["summary"][0]
+    assert (d3["cagr"], d3["maxdd"], d3["ui"], d3["upiEx"], d3["dd50"]) == (22.5, -64.5, 31.9, 0.61, 10.4)
+    d2 = next(r for r in d["summary"] if "2×（QLD）" in r["label"])
+    assert (d2["cagr"], d2["maxdd"], d2["dd50"], d2["upiEx"]) == (18.9, -46.2, 0.0, 0.76)
+    assert len(d["episodes"]) == 7 and d["episodes"][4]["unrecovered"] is True
+    assert len(d["eras"]) == 4 and d["eras"][-1]["d3x"]["cagr"] == 8.7
+    assert d["eras"][2]["d3x"]["mdd5yMed"] == -50.5
+    assert d["whipsaw"]["d3xYears"] == 8 and d["whipsaw"]["totalYears"] == 40
+    assert len(d["kelly"]) == 9 and d["kelly"][4]["lev"] == 2.5 and d["kelly"][4]["cerG2"] == 17.8
+    assert len(d["blends"]) == 5 and d["blends"][0]["cagr"] == 23.7
+    assert len(d["bootstrap"]) == 4 and d["bootstrap"][0]["pBelow70"] == 20.3
+    assert len(d["stopScreen"]) == 7 and len(d["stopFragility"]) == 8
 
 
 def test_table_lookup_is_by_label_not_position():
