@@ -7,7 +7,8 @@ import sys
 if (sys.stdout.encoding or '').lower() != 'utf-8':
     sys.stdout.reconfigure(encoding='utf-8')
 
-from backtest.strat_backtest import (SMATrendFollowing, StagedExitDualSignal, _download_with_retry,
+from backtest.strat_backtest import (SMATrendFollowing, SMA50ThreeStateVol,
+                                     StagedExitDualSignal, _download_with_retry,
                                      get_current_defensive_rotation, get_cached_data)
 
 # DualSignalAgreement reads ^NDX/^GSPC (and ^VIX) through get_cached_data, which
@@ -87,7 +88,7 @@ def signal_duration_text(stats):
             f"({stats['days_in_current_state']} trading days)")
 
 
-def generate_market_report(strategy, strategy_d, strategy_d_notax, monitor_ticker="QQQ", leveraged_ticker="TQQQ", sp500_ticker="SPY"):
+def generate_market_report(strategy, strategy_d, strategy_d_notax, monitor_ticker="QQQ", leveraged_ticker="TQQQ", sp500_ticker="SPY", shared_data=None):
     """
     Fetches strategy stats and formats them into your report template.
     Downloads all required tickers in a single yf.download call to avoid
@@ -95,8 +96,9 @@ def generate_market_report(strategy, strategy_d, strategy_d_notax, monitor_ticke
     """
 
     # Single download covering all tickers needed by both strategy calls.
-    all_tickers = f"{monitor_ticker} {leveraged_ticker} {sp500_ticker} ^VIX KMLM TLT GLD SHY"
-    shared_data = _download_with_retry(all_tickers)
+    if shared_data is None:
+        all_tickers = f"{monitor_ticker} {leveraged_ticker} {sp500_ticker} ^VIX KMLM TLT GLD SHY"
+        shared_data = _download_with_retry(all_tickers)
 
     # Get the stats dictionary from the strategy for both indices
     stats_ndx   = strategy.get_live_stats(monitor_ticker, leveraged_ticker, data=shared_data)
@@ -207,6 +209,112 @@ def generate_market_report(strategy, strategy_d, strategy_d_notax, monitor_ticke
     return message
 
 
+def s50_target_label(state: str, leveraged_ticker="TQQQ", monitor_ticker="QQQ", defensive="SHY / SGOV") -> str:
+    """Human-readable target allocation for one of the 3 SMA50_3st_vol states."""
+    return {
+        "BULL_3X":   f"100% {leveraged_ticker} (3x)",
+        "WEAK_1X":   f"100% {monitor_ticker} (1x)",
+        "DEFENSIVE": f"100% {defensive} (0x Defensive)",
+    }[state]
+
+
+def s50_action_text(stats, leveraged_ticker="TQQQ", monitor_ticker="QQQ", defensive="SHY / SGOV") -> str:
+    """Headline action for the next market open under SMA50_3st_vol."""
+    st_today = stats["s50_state_today"]
+    st_next = stats["s50_state_next"]
+    if st_next == st_today:
+        return f"Hold {s50_target_label(st_next, leveraged_ticker, monitor_ticker, defensive)}"
+    if st_next == "DEFENSIVE":
+        from_tkr = leveraged_ticker if st_today == "BULL_3X" else monitor_ticker
+        return f"Panic Exit — SELL {from_tkr}, BUY 100% {defensive} (0x Defensive) at next open"
+    if st_today == "DEFENSIVE":
+        to_lbl = s50_target_label(st_next, leveraged_ticker, monitor_ticker, defensive)
+        return f"Re-entry — SELL Defensive, BUY {to_lbl} at next open"
+    if st_today == "BULL_3X" and st_next == "WEAK_1X":
+        return f"Downgrade — SELL {leveraged_ticker}, BUY 100% {monitor_ticker} (1x) at next open"
+    return f"Upgrade — SELL {monitor_ticker}, BUY 100% {leveraged_ticker} (3x) at next open"
+
+
+def generate_s50_report(strategy_s50, monitor_ticker="QQQ", leveraged_ticker="TQQQ", shared_data=None):
+    """Generates the standalone SMA50_3st_vol (31%/29%) Discord report for the
+    dedicated S50 channel, reusing the original KMLM / TLT / GLD / SHY
+    126-day momentum defensive rotation."""
+    if shared_data is None:
+        all_tickers = f"{monitor_ticker} {leveraged_ticker} ^VIX KMLM TLT GLD SHY"
+        shared_data = _download_with_retry(all_tickers)
+
+    stats = strategy_s50.get_live_stats(monitor_ticker, leveraged_ticker, data=shared_data)
+    def_rot = get_current_defensive_rotation(shared_data)
+
+    winner = def_rot["winner"]
+    display_winner = "SHY / SGOV" if winner == "SHY" else winner
+    moms = def_rot["momentums"]
+
+    latest_bar = shared_data.index[-1] if len(shared_data.index) > 0 else pd.Timestamp.now()
+    date_str = pd.Timestamp(latest_bar).strftime("%Y-%m-%d")
+
+    today_lbl = s50_target_label(stats["s50_state_today"], leveraged_ticker, monitor_ticker, display_winner)
+    next_lbl = s50_target_label(stats["s50_state_next"], leveraged_ticker, monitor_ticker, display_winner)
+    if stats["signal_changed"]:
+        change_alert = f"🔄 **Signal Change Detected!** Trade at next open: {today_lbl} → {next_lbl}"
+    else:
+        change_alert = "✅ Status: No change in signal."
+
+    band_pos = stats["band_position"]
+    band_label, band_emoji = {
+        "ABOVE_UPPER": ("ABOVE UPPER", "🟩"),
+        "BELOW_LOWER": ("BELOW LOWER", "🟥"),
+        "INSIDE_BAND": ("INSIDE BAND", "🟨"),
+    }[band_pos]
+    trend_label = "BULLISH" if stats["trend_bull_next"] else "WEAK"
+
+    rvol_pct = stats["realized_vol"] * 100.0
+    prev_rvol_pct = stats["prev_realized_vol"] * 100.0
+    exit_pct = stats["vol_exit"] * 100.0
+    reenter_pct = stats["vol_reenter"] * 100.0
+    if stats["vol_panic_next"]:
+        gate_text = f"**PANIC** 🔴 (defensive 0x — clears at ≤ {reenter_pct:.0f}%)"
+    else:
+        gate_text = f"**CALM** 🟢 (risk-on allowed — panic > {exit_pct:.0f}%)"
+
+    def_msg = (
+        f"• Defensive (Original 126d Rotation): Hold **{display_winner}** during 0x Panic\n"
+        f"  - KMLM: {moms.get('KMLM', 0.0)*100:+.2f}%\n"
+        f"  - TLT:  {moms.get('TLT', 0.0)*100:+.2f}%\n"
+        f"  - GLD:  {moms.get('GLD', 0.0)*100:+.2f}%\n"
+        f"  - SHY / SGOV:  {moms.get('SHY', 0.0)*100:+.2f}%"
+    )
+
+    tag = " 🔄 (trade at next open)" if stats["signal_changed"] else ""
+    headline = s50_action_text(stats, leveraged_ticker, monitor_ticker, display_winner)
+
+    message = (
+        f"📅 **SMA50 3-State Vol Monitor Report ({date_str} close)**\n"
+        f"ⓘ Recommended action is for the next market open (tax-advantaged / 0% capital-gains accounts).\n"
+        f"{change_alert}\n"
+        f"--------------------------\n"
+        f"📈 **NASDAQ-100 TREND ({monitor_ticker} — SMA{strategy_s50.sma_window} ± {strategy_s50.atr_multiplier:.1f}×ATR14)**\n"
+        f"• Price: {stats['qqq_price']:.2f} | SMA({strategy_s50.sma_window}): {stats['current_sma']:.2f} | ATR(14): {stats['current_atr']:.2f}\n"
+        f"• ATR Channel: {stats['lower_bound']:.2f} - {stats['upper_bound']:.2f}\n"
+        f"• Band: **{band_label}** {band_emoji} | Trend State: **{trend_label}**\n\n"
+        f"🌊 **VOLATILITY GATE ({monitor_ticker} {strategy_s50.vol_window}d Realized Vol — {exit_pct:.0f}% / {reenter_pct:.0f}%)**\n"
+        f"• {strategy_s50.vol_window}d Realized Vol: **{rvol_pct:.2f}%** (prev: {prev_rvol_pct:.2f}%)\n"
+        f"• Gate Status: {gate_text}\n"
+        f"--------------------------\n"
+        f"💰 **ASSET ALLOCATION**\n"
+        f"• 3x Bull ({leveraged_ticker}): {stats['leveraged_price']:.2f} | 1x Weak ({monitor_ticker}): {stats['qqq_price']:.2f}\n"
+        f"{def_msg}\n"
+        f"--------------------------\n"
+        f"🚩 **RECOMMENDED ACTION (SMA50 3-State Vol)**\n"
+        f"• **{headline}**{tag}\n"
+        f"  Target at next open: {next_lbl} (today: {today_lbl})\n"
+        f"  State: {stats['s50_state_today']} — since {stats['state_since']} ({stats['days_in_current_state']} trading days)\n"
+        f"  ⓘ Rules: Vol{strategy_s50.vol_window} > {exit_pct:.0f}% → 0x Defensive (re-enter ≤ {reenter_pct:.0f}%); "
+        f"Calm + Bullish → 3x {leveraged_ticker}; Calm + Weak → 1x {monitor_ticker}."
+    )
+    return message
+
+
 DISCORD_MAX_LEN = 2000
 
 
@@ -241,7 +349,12 @@ def send_discord_message(webhook_url: str, message: str, timeout: int = 30) -> N
 
 def run_bot():
     webhook_url = os.environ.get("DISCORD_WEBHOOK")
+    s50_webhook_url = os.environ.get("DISCORD_WEBHOOK_S50")
     refresh_live_index_data()
+
+    # Single shared download covering both the primary report and the S50 report.
+    all_tickers = "QQQ TQQQ SPY ^VIX KMLM TLT GLD SHY"
+    shared_data = _download_with_retry(all_tickers)
 
     strat = SMATrendFollowing(sma_window=200, t2_confirmation=True)
     # Target portfolio: tax-advantaged = D + A2 (dual-signal + 8%/60d trailing
@@ -251,14 +364,23 @@ def run_bot():
     strat_d = StagedExitDualSignal(sma_window=200, atr_multiplier=2.5, t2_confirmation=False,
                                    trailing_stop_pct=0.08, trailing_stop_cooldown_days=60, **a2)
     strat_d_notax = StagedExitDualSignal(sma_window=200, atr_multiplier=2.5, t2_confirmation=False, **a2)
-    message = generate_market_report(strat, strat_d, strat_d_notax)
-    
-    # Send to Discord
+    message = generate_market_report(strat, strat_d, strat_d_notax, shared_data=shared_data)
+
+    strat_s50 = SMA50ThreeStateVol(sma_window=50, atr_multiplier=1.0, vol_window=20,
+                                   vol_exit=0.31, vol_reenter=0.29)
+    s50_message = generate_s50_report(strat_s50, shared_data=shared_data)
+
+    # Send to Discord (each channel is independent; unset webhooks are skipped
+    # unless neither is set, in which case both reports print for local preview).
     if webhook_url:
         send_discord_message(webhook_url, message)
-    else:
+    if s50_webhook_url:
+        send_discord_message(s50_webhook_url, s50_message)
+    if not webhook_url and not s50_webhook_url:
         print(message)
-    
+        print("\n" + "=" * 60 + "\n")
+        print(s50_message)
+
     # Exit successfully
     sys.exit(0)
 
