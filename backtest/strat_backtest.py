@@ -1019,6 +1019,154 @@ class DynamicLeverageTrend(BaseStrategy):
         df['in_market'] = df['target_leverage'] > 0
         return df
 
+
+class SMA50ThreeStateVol(BaseStrategy):
+    """Medium-horizon 3-state volatility-gated trend strategy for ^NDX / QQQ.
+
+    Designed for tax-advantaged (0% capital-gains tax) accounts:
+      - Trend band: SMA(50) +/- 1.0 * ATR(14) with hysteresis (holds prior
+        trend state while Close remains inside the channel).
+      - Volatility gate: 20-day annualized realized volatility of Close with
+        anti-jitter hysteresis (enters panic > vol_exit [31%], exits panic
+        <= vol_reenter [29%]).
+      - 3-state target exposure (executed at next open, strictly lookahead-free):
+          * DEFENSIVE (0x): panic vol gate is active (regardless of trend)
+          * BULL_3X   (3x): calm vol gate AND bullish trend state -> TQQQ
+          * WEAK_1X   (1x): calm vol gate AND weak/bearish trend  -> QQQ
+    """
+
+    def __init__(self, sma_window=50, atr_multiplier=1.0, vol_window=20,
+                 vol_exit=0.31, vol_reenter=0.29,
+                 bull_leverage=3.0, weak_leverage=1.0):
+        super().__init__(
+            name=(f"SMA {sma_window} 3-State Vol (ATR x{atr_multiplier}, "
+                  f"Vol{vol_window} {vol_exit*100:.0f}/{vol_reenter*100:.0f}%)")
+        )
+        self.sma_window = int(sma_window)
+        self.atr_multiplier = float(atr_multiplier)
+        self.vol_window = int(vol_window)
+        self.vol_exit = float(vol_exit)
+        self.vol_reenter = float(vol_reenter)
+        self.bull_leverage = float(bull_leverage)
+        self.weak_leverage = float(weak_leverage)
+
+    def _add_indicator_logic(self, df):
+        df = df.copy()
+        df['SMA'] = df['Close'].rolling(window=self.sma_window).mean()
+        upper = df['SMA'] + df['ATR'] * self.atr_multiplier
+        lower = df['SMA'] - df['ATR'] * self.atr_multiplier
+        df['Upper_Band'] = upper
+        df['Lower_Band'] = lower
+
+        # Trend hysteresis state decided at day t close, executed at day t+1 open.
+        buy = df['Close'] > upper
+        sell = df['Close'] < lower
+        raw_trend = pd.Series(np.nan, index=df.index, dtype=float)
+        raw_trend.loc[buy] = 1.0
+        raw_trend.loc[sell] = 0.0
+        init_val = 1.0 if (pd.notna(lower.iloc[0]) and df['Close'].iloc[0] >= lower.iloc[0]) else 0.0
+        raw_trend = raw_trend.ffill().fillna(init_val)
+        trend_bull = raw_trend.shift(1).fillna(init_val).astype(bool).to_numpy()
+
+        # 20-day annualized realized volatility at day t close, executed at t+1 open.
+        rvol_close = df['Close'].pct_change().rolling(self.vol_window).std() * np.sqrt(252.0)
+        df['Realized_Vol'] = rvol_close
+        rvol_exec = rvol_close.shift(1).to_numpy(dtype=float)
+
+        n = len(df)
+        vol_panic = np.zeros(n, dtype=bool)
+        target_lev = np.zeros(n, dtype=float)
+        states = np.full(n, "DEFENSIVE", dtype=object)
+
+        panic = False
+        for i in range(n):
+            rv = rvol_exec[i]
+            if np.isnan(rv):
+                continue
+            if not panic:
+                if rv > self.vol_exit:
+                    panic = True
+            else:
+                if rv <= self.vol_reenter:
+                    panic = False
+            vol_panic[i] = panic
+            if panic:
+                target_lev[i] = 0.0
+                states[i] = "DEFENSIVE"
+            elif trend_bull[i]:
+                target_lev[i] = self.bull_leverage
+                states[i] = "BULL_3X"
+            else:
+                target_lev[i] = self.weak_leverage
+                states[i] = "WEAK_1X"
+
+        df['trend_bull'] = trend_bull
+        df['vol_panic'] = vol_panic
+        df['s50_state'] = states
+        df['target_leverage'] = target_lev
+        df['in_market'] = df['target_leverage'] > 0
+        return df
+
+    def get_live_stats(self, monitor_ticker="QQQ", leveraged_ticker="TQQQ", data=None):
+        stats = super().get_live_stats(monitor_ticker, leveraged_ticker, data=data)
+
+        state_today = str(self.df['s50_state'].iloc[-1])
+        state_next = str(self.df_next['s50_state'].iloc[-1])
+
+        # Streak of the exact 3-state regime currently held (BULL_3X / WEAK_1X / DEFENSIVE)
+        state_vals = self.df['s50_state'].values
+        streak = 0
+        for v in reversed(state_vals):
+            if str(v) == state_today:
+                streak += 1
+            else:
+                break
+        state_since = self.df.index[-streak] if streak <= len(self.df) else self.df.index[0]
+
+        price = float(self.df['Close'].iloc[-1])
+        sma = float(self.df['SMA'].iloc[-1])
+        atr = float(self.df['ATR'].iloc[-1])
+        upper = float(self.df['Upper_Band'].iloc[-1])
+        lower = float(self.df['Lower_Band'].iloc[-1])
+        if price > upper:
+            band_pos = "ABOVE_UPPER"
+        elif price < lower:
+            band_pos = "BELOW_LOWER"
+        else:
+            band_pos = "INSIDE_BAND"
+
+        rvol_now = float(self.df['Realized_Vol'].iloc[-1])
+        rvol_prev = float(self.df['Realized_Vol'].iloc[-2]) if len(self.df) >= 2 else float("nan")
+
+        action_map = {"BULL_3X": "BUY/HOLD 3X", "WEAK_1X": "HOLD 1X", "DEFENSIVE": "SELL/DEFENSIVE"}
+        pos_map = {"BULL_3X": "3x leveraged", "WEAK_1X": "1x unleveraged", "DEFENSIVE": "defensive"}
+
+        stats.update({
+            "action": action_map[state_next],
+            "position": pos_map[state_today],
+            "signal_changed": state_next != state_today,
+            "days_in_current_state": int(streak),
+            "state_since": state_since.strftime("%Y-%m-%d"),
+            "s50_state_today": state_today,
+            "s50_state_next": state_next,
+            "target_leverage_today": float(self.df['target_leverage'].iloc[-1]),
+            "target_leverage_next": float(self.df_next['target_leverage'].iloc[-1]),
+            "current_sma": sma,
+            "current_atr": atr,
+            "upper_bound": upper,
+            "lower_bound": lower,
+            "band_position": band_pos,
+            "trend_bull_today": bool(self.df['trend_bull'].iloc[-1]),
+            "trend_bull_next": bool(self.df_next['trend_bull'].iloc[-1]),
+            "realized_vol": rvol_now,
+            "prev_realized_vol": rvol_prev,
+            "vol_exit": self.vol_exit,
+            "vol_reenter": self.vol_reenter,
+            "vol_panic_today": bool(self.df['vol_panic'].iloc[-1]),
+            "vol_panic_next": bool(self.df_next['vol_panic'].iloc[-1]),
+        })
+        return stats
+
 class VolatilityFilter(BaseStrategy):
     def __init__(self, name="VIX Filter (<25)", vix_threshold=25):
         super().__init__(name)
