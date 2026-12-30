@@ -59,6 +59,8 @@ def test_tradebot_key_values(exported):
     assert (a2_d["cagr10Pre"], a2_d["sharpe"], a2_d["best"]) == (28.62, 0.67, True)
     assert d["oos"]["oosRank"] == 30 and d["oos"]["variants"] == 44
     assert d["oos"]["median"] == 30.0 and d["oos"]["min"] == 15.70
+    neg_ideas = [n["idea"] for n in d["negative"]]
+    assert any("V2.0" in s for s in neg_ideas) and any("替代降槓桿" in s for s in neg_ideas)
 
 
 def test_lowrisk_key_values(exported):
@@ -94,6 +96,14 @@ def test_risk_dashboard_key_values(exported):
     assert len(d["blends"]) == 5 and d["blends"][0]["cagr"] == 23.7
     assert len(d["bootstrap"]) == 4 and d["bootstrap"][0]["pBelow70"] == 20.3
     assert len(d["stopScreen"]) == 7 and len(d["stopFragility"]) == 8
+    v2 = d["v2Research"]
+    assert len(v2["v2Compare"]) == 5 and v2["v2Compare"][2]["cagr"] == 23.9
+    assert len(v2["v2Delay"]) == 3 and v2["v2Delay"][1]["soloCagr"] == 18.8
+    assert len(v2["deleveraging"]) == 10
+    assert all("<br>" not in r["rule"] and "(註)" not in r["rule"] and "GSPC" not in r["rule"] for r in v2["deleveraging"])
+    assert all("MDD " not in r["reason"] and "y" not in r["maxUw"] for r in v2["deleveraging"])
+    assert len(v2["cA2Recent20y"]) == 3 and v2["cA2Recent20y"][1]["cagr20y"] == 23.6
+    assert len(v2["cA2Tax40y"]) == 6 and v2["cA2Tax40y"][1]["diffVs3x"] == -0.61 and v2["cA2Tax40y"][4]["cagr"] == 20.3
 
 
 def test_table_lookup_is_by_label_not_position():
