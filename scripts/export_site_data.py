@@ -230,6 +230,10 @@ TB_NEGATIVE = [
      "result": "崩盤保護相當或更好，但報酬成本高 3–6 倍且交易更多", "verdict": "不採用"},
     {"idea": "14 種替代停損（提前解鎖／ATR 停損／冷卻降檔）",
      "result": "提前解鎖在 2000 死貓跳全破防（−85%～−90%）；ATR 與降檔不穩", "verdict": "不採用"},
+    {"idea": "高頻均線波動輪動（V2.0：EMA 5/15/30 + 波動濾網）",
+     "result": "與現行策略各半混搭且嚴格隔日開盤表現佳，但單獨年換手 ~14 次、晚 1 天換倉即掉 3.2 個百分點", "verdict": "不作低頻預設"},
+    {"idea": "8 大類 30+ 種替代降槓桿指標（SMA50 / VIX / 利差等）",
+     "result": "40 年長週期皆無法同時打敗 D+A2 3× 或靜態 2×（信用利差補入 1987 崩至最大回撤 −78%～−87%）", "verdict": "不採用"},
 ]
 
 # README "Backtest Results — Final Decision" table: source label -> site label
@@ -1020,6 +1024,193 @@ def build_risk_dashboard() -> dict:
         "kelly": kelly,
         "blends": blends,
         "stopScreen": stop_screen,
+        "v2Research": build_v2_research(),
+    }
+
+
+RD_V2_DOC = "docs/v2-ema-vol-and-c-a2-research-2026-12.md"
+
+RD_V2_COMPARE = [
+    ("V2.0 Vol<30%（0 bp）", "V2.0（0 滑價理想值）", False, False),
+    ("V2.0 Vol<30%（10 bp 滑價）", "V2.0（扣 0.1% 滑價）", False, False),
+    ("50% D+A2 3× + 50% V2.0（10 bp）", "50/50 D+A2 + V2.0（扣 0.1% 滑價）", True, False),
+    ("對照 D+A2 3×（現行免稅主力）", "對照：D+A2 3×（免稅主力）", False, True),
+    ("對照 C+A2 3×（稅前無停損）", "對照：C+A2 3×（稅前無停損）", False, True),
+]
+
+RD_V2_DELAY = [
+    ("嚴格隔日開盤（T+1，零拖延）", "嚴格隔日開盤（零拖延）", True),
+    ("晚 1 天換倉（T+2）", "晚 1 天換倉", False),
+    ("只看週末（週五算、週一開盤動）", "只看週末（週一開盤換倉）", False),
+]
+
+RD_CA2_20Y = [
+    ("C+A2 3.0× (TQQQ)", "C+A2 3×（全 TQQQ）", False),
+    ("C+A2 2.5× (50T/50Q)", "C+A2 2.5×（半 TQQQ + 半 QLD）", True),
+    ("C+A2 2.0× (QLD)", "C+A2 2×（全 QLD）", False),
+]
+
+RD_CA2_40Y = [
+    ("免稅 C+A2 3.0×", "免稅", "3×", False),
+    ("免稅 C+A2 2.5×", "免稅", "2.5×", True),
+    ("免稅 C+A2 2.0×", "免稅", "2×", False),
+    ("應稅 C+A2 3.0×", "美國應稅（稅後）", "3×", False),
+    ("應稅 C+A2 2.5×", "美國應稅（稅後）", "2.5×", True),
+    ("應稅 C+A2 2.0×", "美國應稅（稅後）", "2×", False),
+]
+
+
+def _days_int(cell: str) -> int:
+    m = re.search(r"(\d+)", clean_cell(cell))
+    if not m:
+        raise ExportError(f"integer days not found in {cell!r}")
+    return int(m.group(1))
+
+
+def build_v2_research() -> dict:
+    doc = read(RD_V2_DOC)
+
+    # 1.1 V2.0 full-history & real ETF comparison
+    t_v2 = find_table(doc, after="### 1.1", header_has=["40 年 CAGR", "UPI (ex)", "換手/年"], source=RD_V2_DOC)
+    col0 = t_v2.header[0]
+    v2_compare = []
+    for src_label, site_label, best, bench in RD_V2_COMPARE:
+        r = t_v2.row(src_label, col0)
+        etf_cagr, etf_mdd = _cvar_pair(r["2010–26 真實 ETF (MDD)"])
+        row = {
+            "label": site_label,
+            "cagr": f2(r["40 年 CAGR"]),
+            "sharpeEx": f2(r["Sharpe (ex)"]),
+            "maxdd": f2(r["全域 MDD"]),
+            "ui": f2(r["UI"]),
+            "upiEx": f2(r["UPI (ex)"]),
+            "maxUw": _yrs(r["最長水下"]),
+            "cagr2026": f2(r["2020–26 CAGR"]),
+            "etf2010Cagr": etf_cagr,
+            "etf2010Mdd": etf_mdd,
+            "pBelow70": f2(r["自助法 P(MDD<−70%)"]),
+            "turnover": clean_cell(r["換手/年"]),
+        }
+        if best:
+            row["best"] = True
+        if bench:
+            row["bench"] = True
+        v2_compare.append(row)
+
+    # 1.2 Execution delay sensitivity
+    t_del = find_table(doc, after="### 1.2",
+                       header_has=["單獨 V2.0（CAGR / MDD / UPI）", "50/50 混搭（CAGR / MDD / UPI）"], source=RD_V2_DOC)
+    dcol0 = t_del.header[0]
+    v2_delay = []
+    for src_label, site_label, best in RD_V2_DELAY:
+        r = t_del.row(src_label, dcol0)
+        s_cagr, s_mdd, s_upi = _slash_nums(r["單獨 V2.0（CAGR / MDD / UPI）"], 3)
+        b_cagr, b_mdd, b_upi = _slash_nums(r["50/50 混搭（CAGR / MDD / UPI）"], 3)
+        row = {
+            "scenario": site_label,
+            "soloCagr": s_cagr, "soloMdd": s_mdd, "soloUpi": s_upi,
+            "blendCagr": b_cagr, "blendMdd": b_mdd, "blendUpi": b_upi,
+        }
+        if best:
+            row["best"] = True
+        v2_delay.append(row)
+
+    # 2.2 8-family alternative de-leveraging indicators
+    t_dl = find_table(doc, after="### 2.2",
+                      header_has=["指標家族", "代表規則", "失敗主因"], source=RD_V2_DOC)
+    deleveraging = []
+    for r in t_dl.records():
+        fam = clean_cell(r["指標家族"])
+        rule = (
+            clean_cell(r["代表規則"])
+            .replace("<br>", "；")
+            .replace(" *(註)*", "")
+            .replace(" (註)", "")
+            .replace("8%/60d", "8%/60 日")
+            .replace(" (≤22回)", "（≤22 加回）")
+            .replace(" (≤1.1回)", "（≤1.1 加回）")
+            .replace("Vol20/Vol120", "20/120 日波動比")
+            .replace("GSPC 63d<0", "S&P 500 63 日動能 < 0")
+            .replace("C+Vol20/30<30%", "C + 20/30 日波動 < 30%")
+        )
+        reason = clean_cell(r["失敗主因"]).replace(" MDD ", "最大回撤 ").replace("MDD ", "最大回撤 ")
+        row = {
+            "family": fam,
+            "rule": rule,
+            "cagr": clean_cell(r["CAGR"]),
+            "maxdd": clean_cell(r["全域 MDD"]),
+            "ui": clean_cell(r["UI"]),
+            "upiEx": clean_cell(r["UPI (ex)"]),
+            "maxUw": clean_cell(r["最長水下"]).replace("y", " 年"),
+            "turnover": clean_cell(r["換手/年"]),
+            "reason": reason,
+        }
+        if "C+A2 2.0×" in rule:
+            row["best"] = True
+        if fam == "基準":
+            row["bench"] = True
+        deleveraging.append(row)
+
+    # 3.1 C+A2 recent 20-year lived pain (2007-2026)
+    t_20 = find_table(doc, after="### 3.1",
+                      header_has=["檔位", "近 20 年 CAGR", "2022 熊市"], source=RD_V2_DOC)
+    ca2_20y = []
+    for src_label, site_label, best in RD_CA2_20Y:
+        r = t_20.row(src_label, "檔位")
+        etf_cagr, etf_mdd = _cvar_pair(r["真實 ETF (2010–26)"])
+        mdd20, covid22 = _cvar_pair(r["近 20 年 MDD (COVID 22d)"])
+        dd26, yr26 = _cvar_pair(r["2026 實跌 (全年)"])
+        row = {
+            "label": site_label,
+            "cagr20y": f2(r["近 20 年 CAGR"]),
+            "cagr15y": f2(r["近 15 年 CAGR"]),
+            "etf2010Cagr": etf_cagr,
+            "etf2010Mdd": etf_mdd,
+            "mdd20y": mdd20,
+            "covid22d": covid22,
+            "y2022": f2(r["2022 熊市"]),
+            "y2026PeakDd": dd26,
+            "y2026Full": yr26,
+            "daysLt10": _days_int(r["單日 <−10% 天數"]),
+            "dd40Pct": f2(r["水下 ≥40% 天數"]),
+        }
+        if best:
+            row["best"] = True
+        ca2_20y.append(row)
+
+    # 3.2 Tax-exempt vs taxable 40y C+A2 comparison (1986-2026)
+    t_40 = find_table(doc, after="### 3.2",
+                      header_has=["帳戶與檔位", "40 年 CAGR", "相對 3× 差"], source=RD_V2_DOC)
+    cer_col = next(h for h in t_40.header if h.startswith("CER"))
+    ca2_40y = []
+    for src_label, acct, tier, best in RD_CA2_40Y:
+        r = t_40.row(src_label, "帳戶與檔位")
+        diff_raw = clean_cell(r["相對 3× 差"]).replace("pp", "")
+        diff_val = None if diff_raw in ("—", "-", "") else f2(diff_raw)
+        cer_g2, cer_g3 = _slash_nums(r[cer_col], 2)
+        row = {
+            "account": acct,
+            "tier": tier,
+            "label": f"{acct} {tier}",
+            "cagr": f2(r["40 年 CAGR"]),
+            "diffVs3x": diff_val,
+            "maxdd": f2(r["全域 MDD"]),
+            "ui": f2(r["UI"]),
+            "upiEx": f2(r["UPI (ex)"]),
+            "cerG2": cer_g2,
+            "cerG3": cer_g3,
+            "maxUw": _yrs(r["最長水下"]),
+        }
+        if best:
+            row["best"] = True
+        ca2_40y.append(row)
+
+    return {
+        "v2Compare": v2_compare,
+        "v2Delay": v2_delay,
+        "deleveraging": deleveraging,
+        "cA2Recent20y": ca2_20y,
+        "cA2Tax40y": ca2_40y,
     }
 
 
