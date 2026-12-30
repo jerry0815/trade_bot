@@ -4,6 +4,13 @@ All notable changes to this project are documented here.
 
 ---
 
+## [2026-12-30] — V2.0 EMA/Vol rotation, de-leveraging indicator screen, and C+A2 2.5× synthesis
+
+- **Docs**: added [`docs/v2-ema-vol-and-c-a2-research-2026-12.md`](docs/v2-ema-vol-and-c-a2-research-2026-12.md) and indexed it in `README.md` (`bot.py` unchanged):
+  - **V2.0 (TQQQ EMA 5/15/30 + QQQ 20d vol rotation)**: validated across 1986–2026 synthetic history, 2010–2026 real ETFs (`TQQQ/QQQ/BIL`), ablations, and stationary bootstrap. At `Vol < 30%` (tax-exempt, ≤10 bps slippage), it lowers MaxDD (−52.9%) and max underwater (3.4y) vs `D+A2 3×`, and a 50/50 blend reaches 23.9% CAGR / −51.9% MDD — but ~14.4 switches/yr (up to 8/mo) and steep +1-day execution-delay decay (22.0% → 18.8%) make it unsuitable as a low-frequency manual default.
+  - **Alternative de-leveraging indicators (negative finding)**: screened 8 indicator families (30+ rules: SMA50/100, VIX, vol-ratio, BAA10Y credit spread, overextension, momentum/RSI, cross-asset ratios, dynamic DD/vol gearing) on `C`; none beat static `C+A2 2.0× / 2.5×` over 40 years.
+  - **`C+A2` 20-year pain & 2.5× conclusion**: documented 2007–2026 lived drawdowns (25 actions in 20y; 2026 −53.5% vs COVID −70.0%) and pre-tax/after-tax leverage comparison confirming **`C+A2 2.5×` (50% TQQQ + 50% QLD)** as the Kelly/CRRA sweet spot for low-frequency investors in both tax-exempt (22.4% vs 23.1% at 3×) and taxable (20.3% vs 20.8%) accounts.
+
 ## [2026-12-29] — Multi-dimensional risk dashboard, upgraded bootstrap, and data refresh
 
 - **Risk metrics framework**: added reusable [`backtest/risk_metrics.py`](backtest/risk_metrics.py)
