@@ -892,21 +892,64 @@ class StagedExitDualSignal(DualSignalAgreement):
     A2 staged exit on top: on an exit keep 1/3 for up to 20 trading days and
     buy back to full if the signal re-enters inside that window.
 
+    Optional `exit_vol_gate` (e.g. 0.28 for taxable accounts): while invested,
+    only initiate the A2 staged exit on a dual-signal breakdown when the
+    prior-close annualized realized volatility of `exit_vol_ticker` (^NDX)
+    exceeds `exit_vol_gate`. Low-volatility dips below the lower band are held
+    through without realizing capital-gains taxes. Once an exit starts, the
+    standard A2 countdown runs to completion unless the dual signal re-enters.
+
     Leaves the engine untouched: the strategy emits target_leverage = L * f
     and in_market = target_leverage > 0. The pre-A2 column is kept as
     base_in_market for live reporting."""
 
-    def __init__(self, *args, leverage=3.0, keep=1/3, hold=20, **kwargs):
+    def __init__(self, *args, leverage=3.0, keep=1/3, hold=20,
+                 exit_vol_gate=None, exit_vol_window=20, exit_vol_ticker="^NDX",
+                 **kwargs):
         super().__init__(*args, **kwargs)
         self.leverage = leverage
         self.keep = keep
         self.hold = hold
+        self.exit_vol_gate = float(exit_vol_gate) if exit_vol_gate is not None else None
+        self.exit_vol_window = int(exit_vol_window)
+        self.exit_vol_ticker = exit_vol_ticker
+        if self.exit_vol_gate is not None:
+            self.name += f" [VolGate>{self.exit_vol_gate*100:.0f}%]"
         self.name += f" [A2 keep {keep:.2f}/{hold}d]"
 
     def _add_indicator_logic(self, df):
         df = super()._add_indicator_logic(df)
-        df['base_in_market'] = df['in_market'].copy()
-        f, days = partial_exit_days(df['in_market'].values, keep=self.keep, hold=self.hold)
+        raw_inm = df['in_market'].to_numpy(dtype=bool)
+        df['raw_dual_in_market'] = raw_inm.copy()
+
+        if self.exit_vol_gate is not None:
+            vol_close = get_cached_signals(self.exit_vol_ticker, self.sma_window)['Close']
+            rvol_series = vol_close.pct_change().rolling(self.exit_vol_window).std() * np.sqrt(252.0)
+            rvol_aligned = rvol_series.reindex(df.index).ffill()
+            rvol_exec = rvol_aligned.shift(1).to_numpy(dtype=float)
+
+            eff = np.zeros(len(raw_inm), dtype=bool)
+            if len(raw_inm) > 0:
+                eff[0] = raw_inm[0]
+            for i in range(1, len(raw_inm)):
+                if raw_inm[i]:
+                    eff[i] = True
+                elif eff[i - 1]:
+                    rv = rvol_exec[i]
+                    eff[i] = False if (np.isnan(rv) or rv > self.exit_vol_gate) else True
+                else:
+                    eff[i] = False
+
+            df['exit_vol'] = rvol_aligned
+            df['vol_gate_held'] = (~raw_inm) & eff
+            effective_inm = eff
+        else:
+            df['exit_vol'] = np.nan
+            df['vol_gate_held'] = False
+            effective_inm = raw_inm
+
+        df['base_in_market'] = effective_inm.copy()
+        f, days = partial_exit_days(effective_inm, keep=self.keep, hold=self.hold)
         df['a2_fraction'] = f
         df['a2_day'] = days
         df['target_leverage'] = self.leverage * f
@@ -928,7 +971,7 @@ class StagedExitDualSignal(DualSignalAgreement):
         # target_leverage > 0: the 1/3 hold would read as "invested" and the
         # 2/3 sale on the exit day as "no change". Re-derive the report fields
         # from the A2 exposure fraction instead, and keep the pre-A2 signal
-        # (base_in_market, post-trailing-stop for D) under base_* keys.
+        # (base_in_market, post-trailing-stop / post-vol-gate) under base_* keys.
         f_today = float(self.df['a2_fraction'].iloc[-1])
         f_next = float(self.df_next['a2_fraction'].iloc[-1])
         k_today = int(self.df['a2_day'].iloc[-1])
@@ -958,6 +1001,7 @@ class StagedExitDualSignal(DualSignalAgreement):
             else:
                 break
         label = {"full": "invested", "partial": "partial", "cash": "in cash"}
+        exit_vol_now = float(self.df['exit_vol'].iloc[-1]) if pd.notna(self.df['exit_vol'].iloc[-1]) else float("nan")
         stats.update({
             "action": {"full": "BUY/HOLD", "partial": "PARTIAL", "cash": "SELL/CASH"}[lvl_next],
             "position": label[lvl_today],
@@ -977,6 +1021,12 @@ class StagedExitDualSignal(DualSignalAgreement):
             "base_action": "BUY/HOLD" if base_next else "SELL/CASH",
             "base_position": "invested" if base_today else "in cash",
             "base_signal_changed": base_next != base_today,
+            "exit_vol_gate": self.exit_vol_gate,
+            "exit_vol_window": self.exit_vol_window,
+            "exit_vol_now": exit_vol_now,
+            "vol_gate_held_today": bool(self.df['vol_gate_held'].iloc[-1]),
+            "vol_gate_held_next": bool(self.df_next['vol_gate_held'].iloc[-1]),
+            "raw_dual_in_market_next": bool(self.df_next['raw_dual_in_market'].iloc[-1]),
         })
         return stats
 
@@ -1026,27 +1076,42 @@ class SMA50ThreeStateVol(BaseStrategy):
     Designed for tax-advantaged (0% capital-gains tax) accounts:
       - Trend band: SMA(50) +/- 1.0 * ATR(14) with hysteresis (holds prior
         trend state while Close remains inside the channel).
-      - Volatility gate: 20-day annualized realized volatility of Close with
-        anti-jitter hysteresis (enters panic > vol_exit [31%], exits panic
-        <= vol_reenter [29%]).
+      - PureEcho 3-state volatility FSM (strictly shifted 1 day, zero delayed
+        panic entries vs classic Vol20):
+          * CALM -> PANIC whenever Vol20 > vol_exit (31%).
+          * PANIC -> CALM when Vol20 <= vol_reenter (29%); else -> ECHO_CLEARED
+            when short_vol_clear is set and Vol10 <= short_vol_clear (22%),
+            releasing stale 20-day boxcar echo once recent volatility has calmed.
+          * ECHO_CLEARED -> CALM when Vol20 <= vol_reenter (29%); else -> PANIC
+            when Vol10 > short_vol_enter (24%) if a second crash wave erupts.
+        (Set short_vol_clear=None to revert to classic 2-state Vol20 hysteresis.)
       - 3-state target exposure (executed at next open, strictly lookahead-free):
-          * DEFENSIVE (0x): panic vol gate is active (regardless of trend)
-          * BULL_3X   (3x): calm vol gate AND bullish trend state -> TQQQ
-          * WEAK_1X   (1x): calm vol gate AND weak/bearish trend  -> QQQ
+          * DEFENSIVE (0x): volatility regime is PANIC (regardless of trend)
+          * BULL_3X   (3x): CALM or ECHO_CLEARED AND bullish trend -> TQQQ
+          * WEAK_1X   (1x): CALM or ECHO_CLEARED AND weak trend    -> QQQ
     """
 
     def __init__(self, sma_window=50, atr_multiplier=1.0, vol_window=20,
                  vol_exit=0.31, vol_reenter=0.29,
+                 short_vol_window=10, short_vol_enter=0.24, short_vol_clear=0.22,
                  bull_leverage=3.0, weak_leverage=1.0):
+        echo_tag = (
+            f", PureEcho V{int(short_vol_window)} "
+            f"{short_vol_enter*100:.0f}/{short_vol_clear*100:.0f}%"
+            if short_vol_clear is not None else ""
+        )
         super().__init__(
             name=(f"SMA {sma_window} 3-State Vol (ATR x{atr_multiplier}, "
-                  f"Vol{vol_window} {vol_exit*100:.0f}/{vol_reenter*100:.0f}%)")
+                  f"Vol{vol_window} {vol_exit*100:.0f}/{vol_reenter*100:.0f}%{echo_tag})")
         )
         self.sma_window = int(sma_window)
         self.atr_multiplier = float(atr_multiplier)
         self.vol_window = int(vol_window)
         self.vol_exit = float(vol_exit)
         self.vol_reenter = float(vol_reenter)
+        self.short_vol_window = int(short_vol_window)
+        self.short_vol_enter = float(short_vol_enter) if short_vol_enter is not None else None
+        self.short_vol_clear = float(short_vol_clear) if short_vol_clear is not None else None
         self.bull_leverage = float(bull_leverage)
         self.weak_leverage = float(weak_leverage)
 
@@ -1068,29 +1133,48 @@ class SMA50ThreeStateVol(BaseStrategy):
         raw_trend = raw_trend.ffill().fillna(init_val)
         trend_bull = raw_trend.shift(1).fillna(init_val).astype(bool).to_numpy()
 
-        # 20-day annualized realized volatility at day t close, executed at t+1 open.
-        rvol_close = df['Close'].pct_change().rolling(self.vol_window).std() * np.sqrt(252.0)
+        # Annualized realized volatilities at day t close, executed at t+1 open.
+        rets = df['Close'].pct_change()
+        rvol_close = rets.rolling(self.vol_window).std() * np.sqrt(252.0)
+        svol_close = rets.rolling(self.short_vol_window).std() * np.sqrt(252.0)
         df['Realized_Vol'] = rvol_close
+        df['Short_Vol'] = svol_close
         rvol_exec = rvol_close.shift(1).to_numpy(dtype=float)
+        svol_exec = svol_close.shift(1).to_numpy(dtype=float)
+
+        use_echo = (self.short_vol_clear is not None and self.short_vol_enter is not None)
 
         n = len(df)
         vol_panic = np.zeros(n, dtype=bool)
+        vol_regimes = np.full(n, "CALM", dtype=object)
         target_lev = np.zeros(n, dtype=float)
         states = np.full(n, "DEFENSIVE", dtype=object)
 
-        panic = False
+        # 0 = CALM, 1 = PANIC, 2 = ECHO_CLEARED
+        fsm = 0
         for i in range(n):
             rv = rvol_exec[i]
-            if np.isnan(rv):
+            sv = svol_exec[i]
+            if np.isnan(rv) or (use_echo and np.isnan(sv)):
                 continue
-            if not panic:
+            if fsm == 0:
                 if rv > self.vol_exit:
-                    panic = True
-            else:
+                    fsm = 1
+            elif fsm == 1:
                 if rv <= self.vol_reenter:
-                    panic = False
-            vol_panic[i] = panic
-            if panic:
+                    fsm = 0
+                elif use_echo and sv <= self.short_vol_clear:
+                    fsm = 2
+            else:  # ECHO_CLEARED
+                if rv <= self.vol_reenter:
+                    fsm = 0
+                elif use_echo and sv > self.short_vol_enter:
+                    fsm = 1
+
+            is_panic = (fsm == 1)
+            vol_panic[i] = is_panic
+            vol_regimes[i] = "PANIC" if fsm == 1 else ("ECHO_CLEARED" if fsm == 2 else "CALM")
+            if is_panic:
                 target_lev[i] = 0.0
                 states[i] = "DEFENSIVE"
             elif trend_bull[i]:
@@ -1102,6 +1186,7 @@ class SMA50ThreeStateVol(BaseStrategy):
 
         df['trend_bull'] = trend_bull
         df['vol_panic'] = vol_panic
+        df['vol_regime'] = vol_regimes
         df['s50_state'] = states
         df['target_leverage'] = target_lev
         df['in_market'] = df['target_leverage'] > 0
@@ -1137,6 +1222,8 @@ class SMA50ThreeStateVol(BaseStrategy):
 
         rvol_now = float(self.df['Realized_Vol'].iloc[-1])
         rvol_prev = float(self.df['Realized_Vol'].iloc[-2]) if len(self.df) >= 2 else float("nan")
+        svol_now = float(self.df['Short_Vol'].iloc[-1])
+        svol_prev = float(self.df['Short_Vol'].iloc[-2]) if len(self.df) >= 2 else float("nan")
 
         action_map = {"BULL_3X": "BUY/HOLD 3X", "WEAK_1X": "HOLD 1X", "DEFENSIVE": "SELL/DEFENSIVE"}
         pos_map = {"BULL_3X": "3x leveraged", "WEAK_1X": "1x unleveraged", "DEFENSIVE": "defensive"}
@@ -1162,8 +1249,15 @@ class SMA50ThreeStateVol(BaseStrategy):
             "prev_realized_vol": rvol_prev,
             "vol_exit": self.vol_exit,
             "vol_reenter": self.vol_reenter,
+            "short_realized_vol": svol_now,
+            "prev_short_realized_vol": svol_prev,
+            "short_vol_window": self.short_vol_window,
+            "short_vol_enter": self.short_vol_enter,
+            "short_vol_clear": self.short_vol_clear,
             "vol_panic_today": bool(self.df['vol_panic'].iloc[-1]),
             "vol_panic_next": bool(self.df_next['vol_panic'].iloc[-1]),
+            "vol_regime_today": str(self.df['vol_regime'].iloc[-1]),
+            "vol_regime_next": str(self.df_next['vol_regime'].iloc[-1]),
         })
         return stats
 
