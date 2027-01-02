@@ -43,10 +43,16 @@ def _mock_market_data(qqq_closes, gld_boost=False, spread=0.5):
     return df
 
 
-def _s50():
+def _s50(pure_echo=True):
+    if pure_echo:
+        return SMA50ThreeStateVol(
+            sma_window=50, atr_multiplier=1.0, vol_window=20,
+            vol_exit=0.31, vol_reenter=0.29,
+            short_vol_window=10, short_vol_enter=0.24, short_vol_clear=0.22,
+        )
     return SMA50ThreeStateVol(
         sma_window=50, atr_multiplier=1.0, vol_window=20,
-        vol_exit=0.31, vol_reenter=0.29,
+        vol_exit=0.31, vol_reenter=0.29, short_vol_clear=None,
     )
 
 
@@ -60,6 +66,7 @@ def test_calm_uptrend_holds_bull_3x():
     assert not st["signal_changed"]
     assert st["target_leverage_next"] == pytest.approx(3.0)
     assert not st["vol_panic_next"]
+    assert st["vol_regime_next"] == "CALM"
     assert st["band_position"] == "ABOVE_UPPER"
 
 
@@ -88,13 +95,12 @@ def test_calm_pullback_below_lower_band_downgrades_to_weak_1x():
     msg = bot.generate_s50_report(_s50(), shared_data=sub_data)
     assert "Signal Change Detected" in msg
     assert "Downgrade — SELL TQQQ, BUY 100% QQQ (1x) at next open" in msg
+    assert "PureEcho" in msg
+    assert "10d Realized Vol" in msg
     assert len(msg) < bot.DISCORD_MAX_LEN
 
 
-def test_vol_panic_hysteresis_31_exit_and_29_reenter():
-    # Build calm uptrend, then alternating +/-2.3% moves (annualized vol ~36% > 31%)
-    # to trigger panic, then shrink amplitude to ~1.9% (vol ~30%, stays in panic due
-    # to 29% hysteresis), then flat (vol -> 0% <= 29%, exits panic).
+def test_classic_vol_panic_hysteresis_when_echo_disabled():
     calm = list(100.0 + np.arange(140) * 0.2)
     cur = calm[-1]
     panic_leg = []
@@ -102,39 +108,153 @@ def test_vol_panic_hysteresis_31_exit_and_29_reenter():
         cur *= 1.024 if i % 2 == 0 else 0.976
         panic_leg.append(cur)
 
-    # Confirm panic is triggered at the end of panic_leg
-    data_panic = _mock_market_data(calm + panic_leg, gld_boost=True)
-    st_panic = _s50().get_live_stats("QQQ", "TQQQ", data=data_panic)
-    assert st_panic["realized_vol"] > 0.31
-    assert st_panic["vol_panic_next"] is True
-    assert st_panic["s50_state_next"] == "DEFENSIVE"
-    assert st_panic["target_leverage_next"] == pytest.approx(0.0)
-
-    msg = bot.generate_s50_report(_s50(), shared_data=data_panic)
-    assert "PANIC" in msg
-    assert "Hold **GLD** during 0x Panic" in msg
-    assert "100% GLD (0x Defensive)" in msg
-
-    # Now append calm flat-ish bars until realized_vol lands strictly between 29% and 31%,
-    # verifying hysteresis keeps vol_panic active, then further calm bars until <= 29%.
     extended = list(calm + panic_leg)
     for _ in range(30):
         extended.append(extended[-1] * 1.001)
     data_ext = _mock_market_data(extended, gld_boost=True)
-    strat = _s50()
+    strat = _s50(pure_echo=False)
     strat.get_live_stats("QQQ", "TQQQ", data=data_ext)
 
     df = strat.df
     mid_band = df[(df["Realized_Vol"] > 0.29) & (df["Realized_Vol"] <= 0.31)]
-    # Any execution row right after a mid-band close while already in panic must remain in panic
     for dt in mid_band.index:
         pos = df.index.get_loc(dt)
         if pos > 0 and pos + 1 < len(df) and df["vol_panic"].iloc[pos]:
-            assert df["vol_panic"].iloc[pos + 1] is np.bool_(True) or df["vol_panic"].iloc[pos + 1] is True
+            assert bool(df["vol_panic"].iloc[pos + 1]) is True
 
-    # By the end of 30 calm days, vol is far below 29% and panic has cleared
-    assert strat.df_next["vol_panic"].iloc[-1] == False  # noqa: E712
+    assert bool(strat.df_next["vol_panic"].iloc[-1]) is False
     assert strat.df_next["s50_state"].iloc[-1] in ("BULL_3X", "WEAK_1X")
+
+
+def test_pure_echo_early_clear_rearm_and_zero_lookahead():
+    # 1) Calm uptrend -> 2) High-vol shock (Vol20 > 31%, enters PANIC) ->
+    # 3) 10 calm days (Vol10 <= 22% while Vol20 still > 29% -> ECHO_CLEARED!) ->
+    # 4) Second shock burst (Vol10 > 24% while Vol20 still > 29% -> re-arms PANIC!) ->
+    # 5) 25 calm days (Vol20 <= 29% -> CALM).
+    calm = list(100.0 + np.arange(140) * 0.2)
+    cur = calm[-1]
+    shock1 = []
+    for i in range(10):
+        cur *= 1.032 if i % 2 == 0 else 0.968
+        shock1.append(cur)
+
+    # Verify PANIC triggers right after shock1
+    data_panic = _mock_market_data(calm + shock1, gld_boost=True)
+    st_panic = _s50().get_live_stats("QQQ", "TQQQ", data=data_panic)
+    assert st_panic["realized_vol"] > 0.31
+    assert st_panic["vol_regime_next"] == "PANIC"
+    assert st_panic["s50_state_next"] == "DEFENSIVE"
+    msg_panic = bot.generate_s50_report(_s50(), shared_data=data_panic)
+    assert "PANIC" in msg_panic
+    assert "Hold **GLD** during 0x Panic" in msg_panic
+    assert len(msg_panic) < bot.DISCORD_MAX_LEN
+
+    # 10 calm days: Vol10 drops to ~0% <= 22%, while old shock1 keeps Vol20 > 29%
+    cool1 = []
+    for _ in range(10):
+        cur *= 1.001
+        cool1.append(cur)
+    data_echo = _mock_market_data(calm + shock1 + cool1, gld_boost=True)
+    st_echo = _s50().get_live_stats("QQQ", "TQQQ", data=data_echo)
+    assert st_echo["realized_vol"] > 0.29
+    assert st_echo["short_realized_vol"] <= 0.22
+    assert st_echo["vol_regime_next"] == "ECHO_CLEARED"
+    assert st_echo["vol_panic_next"] is False
+    assert st_echo["s50_state_next"] in ("BULL_3X", "WEAK_1X")
+    msg_echo = bot.generate_s50_report(_s50(), shared_data=data_echo)
+    assert "ECHO_CLEARED" in msg_echo
+    assert len(msg_echo) < bot.DISCORD_MAX_LEN
+
+    # Second shock: Vol10 spikes > 24% while Vol20 still > 29% -> re-arms PANIC
+    shock2 = []
+    for i in range(4):
+        cur *= 0.965 if i % 2 == 0 else 1.030
+        shock2.append(cur)
+    data_rearm = _mock_market_data(calm + shock1 + cool1 + shock2, gld_boost=True)
+    st_rearm = _s50().get_live_stats("QQQ", "TQQQ", data=data_rearm)
+    assert st_rearm["short_realized_vol"] > 0.24
+    assert st_rearm["vol_regime_next"] == "PANIC"
+    assert st_rearm["s50_state_next"] == "DEFENSIVE"
+
+    # Full recovery: 25 calm days -> Vol20 <= 29% -> CALM
+    cool2 = []
+    for _ in range(25):
+        cur *= 1.001
+        cool2.append(cur)
+    data_full = _mock_market_data(calm + shock1 + cool1 + shock2 + cool2, gld_boost=True)
+    strat = _s50()
+    st_full = strat.get_live_stats("QQQ", "TQQQ", data=data_full)
+    assert st_full["vol_regime_next"] == "CALM"
+    # Zero lookahead: df_next[:-1] must match df exactly
+    for col in ("s50_state", "vol_panic", "vol_regime", "target_leverage"):
+        assert strat.df_next[col].iloc[:-1].equals(strat.df[col])
+
+
+def test_volgated_ca2_skips_low_vol_breakdown_and_exits_high_vol(monkeypatch):
+    # Gentle low-vol uptrend then slow steady grind below SMA200 - 2.5*ATR
+    # with Vol20 staying well under 28% -> VolGated-C+A2 must stay 100% invested!
+    up = list(100.0 + np.arange(240) * 0.12)
+    cur = up[-1]
+    slow_dip = []
+    for _ in range(55):
+        cur *= 0.996  # -0.4%/day -> annualized vol ~6% << 28%
+        slow_dip.append(cur)
+    closes_low = up + slow_dip
+    idx_low = pd.bdate_range("2025-01-01", periods=len(closes_low), name="Date")
+    vix_low = _bars([15.0] * len(closes_low), idx_low, spread=0.1)
+    monkeypatch.setattr(sb, "DATA_CACHE", {
+        "^NDX": _bars(closes_low, idx_low, spread=0.2),
+        "^GSPC": _bars(closes_low, idx_low, spread=0.2),
+        "^VIX": vix_low,
+    })
+    monkeypatch.setattr(sb, "SIGNAL_CACHE", {})
+    data_low = _mock_market_data(closes_low, spread=0.2)
+
+    plain = sb.StagedExitDualSignal(sma_window=200, atr_multiplier=2.5, t2_confirmation=False,
+                                    leverage=2.0, keep=1/3, hold=20)
+    gated = sb.StagedExitDualSignal(sma_window=200, atr_multiplier=2.5, t2_confirmation=False,
+                                    leverage=2.0, keep=1/3, hold=20,
+                                    exit_vol_gate=0.28, exit_vol_window=20)
+    st_plain = plain.get_live_stats("SPY", "TQQQ", data=data_low)
+    st_gated = gated.get_live_stats("SPY", "TQQQ", data=data_low)
+
+    assert st_plain["a2_state"] in ("exit", "window", "final", "cash")
+    assert st_gated["a2_state"] == "full"
+    assert st_gated["a2_fraction_next"] == pytest.approx(1.0)
+    assert st_gated["vol_gate_held_next"] is True
+    assert st_gated["exit_vol_now"] <= 0.28
+    for col in ("a2_fraction", "a2_day", "base_in_market", "vol_gate_held"):
+        assert gated.df_next[col].iloc[:-1].equals(gated.df[col])
+
+    # Primary report surfaces the VolGate hold cleanly and stays under 2000 chars
+    strat_d = sb.StagedExitDualSignal(sma_window=200, atr_multiplier=2.5, t2_confirmation=False,
+                                      trailing_stop_pct=0.08, trailing_stop_cooldown_days=60,
+                                      leverage=3.0, keep=1/3, hold=20)
+    msg = bot.generate_market_report(sb.SMATrendFollowing(sma_window=200, t2_confirmation=True),
+                                     strat_d, gated, shared_data=data_low)
+    assert "VolGated C+A2" in msg
+    assert "Hold 100% QLD" in msg
+    assert "VolGate active" in msg
+    assert len(msg) < bot.DISCORD_MAX_LEN
+
+    # Now a sharp high-vol crash (Vol20 > 28%) below lower band -> triggers A2 exit day 0!
+    crash_closes = list(up) + [up[-1] * 0.65]
+    idx_c = pd.bdate_range("2025-01-01", periods=len(crash_closes), name="Date")
+    vix_c = _bars([35.0] * len(crash_closes), idx_c, spread=0.1)
+    monkeypatch.setattr(sb, "DATA_CACHE", {
+        "^NDX": _bars(crash_closes, idx_c, spread=0.5),
+        "^GSPC": _bars(crash_closes, idx_c, spread=0.5),
+        "^VIX": vix_c,
+    })
+    monkeypatch.setattr(sb, "SIGNAL_CACHE", {})
+    data_c = _mock_market_data(crash_closes, spread=0.5)
+    st_crash = sb.StagedExitDualSignal(sma_window=200, atr_multiplier=2.5, t2_confirmation=False,
+                                       leverage=2.0, keep=1/3, hold=20,
+                                       exit_vol_gate=0.28, exit_vol_window=20).get_live_stats("SPY", "TQQQ", data=data_c)
+    assert st_crash["exit_vol_now"] > 0.28
+    assert st_crash["a2_state"] == "exit"
+    assert st_crash["a2_fraction_next"] == pytest.approx(1 / 3)
+    assert st_crash["vol_gate_held_next"] is False
 
 
 def test_run_bot_routes_to_both_webhooks_with_single_download(monkeypatch):
@@ -172,8 +292,13 @@ def test_run_bot_routes_to_both_webhooks_with_single_download(monkeypatch):
     assert len(sent) == 2
     assert sent[0][0] == "https://example.invalid/primary"
     assert "Market Monitor Report" in sent[0][1]
+    assert "VolGated C+A2" in sent[0][1]
+    assert "QLD" in sent[0][1]
+    assert len(sent[0][1]) < bot.DISCORD_MAX_LEN
     assert sent[1][0] == "https://example.invalid/s50"
     assert "SMA50 3-State Vol Monitor Report" in sent[1][1]
+    assert "PureEcho" in sent[1][1]
+    assert len(sent[1][1]) < bot.DISCORD_MAX_LEN
 
 
 def test_run_bot_skips_s50_webhook_when_unset(monkeypatch):

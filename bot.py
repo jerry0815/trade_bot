@@ -70,11 +70,23 @@ def format_account_action(label, stats, leveraged_ticker="TQQQ", defensive="SHY 
         rest = "rest" if f_next > 1e-9 else "all"
         target += f", {rest} in {defensive}"
     today = _frac_label(f_today) if f_today > 1e-9 else "0%"
+    vol_gate = stats.get("exit_vol_gate")
+    vol_line = ""
+    if vol_gate is not None:
+        v_now = stats.get("exit_vol_now", float("nan")) * 100.0
+        v_win = stats.get("exit_vol_window", 20)
+        g_pct = vol_gate * 100.0
+        if stats.get("vol_gate_held_next"):
+            vol_line = (f"\n  🛡️ VolGate active: ^NDX Vol{v_win} = {v_now:.2f}% ≤ {g_pct:.0f}% "
+                        f"— holding through low-vol breakdown")
+        else:
+            vol_line = (f"\n  🌊 VolGate: ^NDX Vol{v_win} = {v_now:.2f}% "
+                        f"(exits gated at > {g_pct:.0f}%)")
     return (
         f"• {label}: **{a2_action_text(stats, leveraged_ticker)}**{tag}\n"
         f"  Target at next open: {target} (today: {today}) | "
         f"Base signal: {stats['base_action']}\n"
-        f"  {signal_duration_text(stats)}"
+        f"  {signal_duration_text(stats)}{vol_line}"
     )
 
 
@@ -113,11 +125,8 @@ def generate_market_report(strategy, strategy_d, strategy_d_notax, monitor_ticke
     stats_d = strategy_d.get_live_stats(sp500_ticker, leveraged_ticker, data=shared_data)
     ts = stats_d["trailing_stop"]
 
-    # Taxable-account verdict: the SAME dual-signal agreement WITHOUT the
-    # trailing stop. Table 8 (docs/taxable-account-2026-08-06.md) found the
-    # stop's extra trades realize short-term gains and, after tax, it turns
-    # into a net-negative return trade (dual-signal 23.61% after-tax with the
-    # stop OFF vs 19.82% with it ON) — so a taxable account should skip it.
+    # Taxable-account verdict: dual-signal agreement WITHOUT the trailing stop
+    # (and optionally with exit_vol_gate=0.28 for VolGated C+A2 2x QLD).
     stats_d_notax = strategy_d_notax.get_live_stats(sp500_ticker, leveraged_ticker, data=shared_data)
 
     # A change is an account's target exposure for the next open differing
@@ -184,6 +193,17 @@ def generate_market_report(strategy, strategy_d, strategy_d_notax, monitor_ticke
         f"  - SHY / SGOV:  {moms.get('SHY', 0.0)*100:+.2f}%"
     )
 
+    if stats_d_notax.get("exit_vol_gate") is not None:
+        taxable_ticker = "QLD" if getattr(strategy_d_notax, "leverage", 3.0) == 2.0 else leveraged_ticker
+        taxable_label = (f"Taxable account ({taxable_ticker}) — VolGated C+A2 "
+                         f"(Vol{stats_d_notax['exit_vol_window']} > {stats_d_notax['exit_vol_gate']*100:.0f}%), no stop")
+        taxable_note = (f"  ⓘ Taxable drops the stop and gates A2 exits at ^NDX Vol{stats_d_notax['exit_vol_window']} > "
+                        f"{stats_d_notax['exit_vol_gate']*100:.0f}%: skips low-vol breakdowns to avoid unnecessary tax events.")
+    else:
+        taxable_ticker = leveraged_ticker
+        taxable_label = "Taxable account — dual-signal + A2, no trailing stop"
+        taxable_note = "  ⓘ Taxable drops the stop: after tax its extra trades realize short-term gains and hurt returns (Table 8)."
+
     message = (
         f"📅 **Market Monitor Report ({date_str} close)**\n"
         f"ⓘ Recommended actions are for the next market open.\n"
@@ -200,10 +220,10 @@ def generate_market_report(strategy, strategy_d, strategy_d_notax, monitor_ticke
         f"--------------------------\n"
         f"🚩 **RECOMMENDED ACTION**\n"
         f"{format_account_action('Tax-advantaged account (IRA/401k/Roth) — dual-signal + trailing stop + A2', stats_d, leveraged_ticker, display_winner)}\n"
-        f"{format_account_action('Taxable account — dual-signal + A2, no trailing stop', stats_d_notax, leveraged_ticker, display_winner)}\n"
+        f"{format_account_action(taxable_label, stats_d_notax, taxable_ticker, display_winner)}\n"
         f"  ⓘ A2 staged exit: on an exit sell 2/3 and keep 1/3 for up to 20 trading days; "
         f"buy back to full if the signal re-enters, else sell the last 1/3 on day 20.\n"
-        f"  ⓘ Taxable drops the stop: after tax its extra trades realize short-term gains and hurt returns (Table 8)."
+        f"{taxable_note}"
     )
     
     return message
@@ -272,10 +292,39 @@ def generate_s50_report(strategy_s50, monitor_ticker="QQQ", leveraged_ticker="TQ
     prev_rvol_pct = stats["prev_realized_vol"] * 100.0
     exit_pct = stats["vol_exit"] * 100.0
     reenter_pct = stats["vol_reenter"] * 100.0
-    if stats["vol_panic_next"]:
-        gate_text = f"**PANIC** 🔴 (defensive 0x — clears at ≤ {reenter_pct:.0f}%)"
+    short_clear = stats.get("short_vol_clear")
+    short_enter = stats.get("short_vol_enter")
+    short_w = stats.get("short_vol_window", 10)
+    use_echo = (short_clear is not None and short_enter is not None)
+    vol_regime = stats.get("vol_regime_next", "PANIC" if stats["vol_panic_next"] else "CALM")
+
+    if use_echo:
+        svol_pct = stats["short_realized_vol"] * 100.0
+        prev_svol_pct = stats["prev_short_realized_vol"] * 100.0
+        sc_pct = short_clear * 100.0
+        se_pct = short_enter * 100.0
+        if vol_regime == "PANIC":
+            gate_text = f"**PANIC** 🔴 (defensive 0x — clears at Vol{strategy_s50.vol_window} ≤ {reenter_pct:.0f}% or Vol{short_w} ≤ {sc_pct:.0f}%)"
+        elif vol_regime == "ECHO_CLEARED":
+            gate_text = f"**ECHO_CLEARED** 🟡 (early recovery — Vol{short_w} cooled; re-arms panic > {se_pct:.0f}%)"
+        else:
+            gate_text = f"**CALM** 🟢 (risk-on allowed — panic Vol{strategy_s50.vol_window} > {exit_pct:.0f}%)"
+        vol_header = (f"🌊 **VOLATILITY GATE — PureEcho ({monitor_ticker} Vol{strategy_s50.vol_window} "
+                      f"{exit_pct:.0f}/{reenter_pct:.0f}% | Vol{short_w} {se_pct:.0f}/{sc_pct:.0f}%)**")
+        vol_lines = (f"• {strategy_s50.vol_window}d Realized Vol: **{rvol_pct:.2f}%** (prev: {prev_rvol_pct:.2f}%)\n"
+                     f"• {short_w}d Realized Vol: **{svol_pct:.2f}%** (prev: {prev_svol_pct:.2f}%)\n")
+        rules_line = (f"  ⓘ Rules: Vol{strategy_s50.vol_window} > {exit_pct:.0f}% → 0x Panic "
+                      f"(clears at Vol{strategy_s50.vol_window} ≤ {reenter_pct:.0f}% or Vol{short_w} ≤ {sc_pct:.0f}%, "
+                      f"re-arms > {se_pct:.0f}%); Calm/Echo-Cleared + Bull → 3x {leveraged_ticker}; Weak → 1x {monitor_ticker}.")
     else:
-        gate_text = f"**CALM** 🟢 (risk-on allowed — panic > {exit_pct:.0f}%)"
+        if stats["vol_panic_next"]:
+            gate_text = f"**PANIC** 🔴 (defensive 0x — clears at ≤ {reenter_pct:.0f}%)"
+        else:
+            gate_text = f"**CALM** 🟢 (risk-on allowed — panic > {exit_pct:.0f}%)"
+        vol_header = f"🌊 **VOLATILITY GATE ({monitor_ticker} {strategy_s50.vol_window}d Realized Vol — {exit_pct:.0f}% / {reenter_pct:.0f}%)**"
+        vol_lines = f"• {strategy_s50.vol_window}d Realized Vol: **{rvol_pct:.2f}%** (prev: {prev_rvol_pct:.2f}%)\n"
+        rules_line = (f"  ⓘ Rules: Vol{strategy_s50.vol_window} > {exit_pct:.0f}% → 0x Defensive (re-enter ≤ {reenter_pct:.0f}%); "
+                      f"Calm + Bullish → 3x {leveraged_ticker}; Calm + Weak → 1x {monitor_ticker}.")
 
     def_msg = (
         f"• Defensive (Original 126d Rotation): Hold **{display_winner}** during 0x Panic\n"
@@ -297,8 +346,8 @@ def generate_s50_report(strategy_s50, monitor_ticker="QQQ", leveraged_ticker="TQ
         f"• Price: {stats['qqq_price']:.2f} | SMA({strategy_s50.sma_window}): {stats['current_sma']:.2f} | ATR(14): {stats['current_atr']:.2f}\n"
         f"• ATR Channel: {stats['lower_bound']:.2f} - {stats['upper_bound']:.2f}\n"
         f"• Band: **{band_label}** {band_emoji} | Trend State: **{trend_label}**\n\n"
-        f"🌊 **VOLATILITY GATE ({monitor_ticker} {strategy_s50.vol_window}d Realized Vol — {exit_pct:.0f}% / {reenter_pct:.0f}%)**\n"
-        f"• {strategy_s50.vol_window}d Realized Vol: **{rvol_pct:.2f}%** (prev: {prev_rvol_pct:.2f}%)\n"
+        f"{vol_header}\n"
+        f"{vol_lines}"
         f"• Gate Status: {gate_text}\n"
         f"--------------------------\n"
         f"💰 **ASSET ALLOCATION**\n"
@@ -309,8 +358,7 @@ def generate_s50_report(strategy_s50, monitor_ticker="QQQ", leveraged_ticker="TQ
         f"• **{headline}**{tag}\n"
         f"  Target at next open: {next_lbl} (today: {today_lbl})\n"
         f"  State: {stats['s50_state_today']} — since {stats['state_since']} ({stats['days_in_current_state']} trading days)\n"
-        f"  ⓘ Rules: Vol{strategy_s50.vol_window} > {exit_pct:.0f}% → 0x Defensive (re-enter ≤ {reenter_pct:.0f}%); "
-        f"Calm + Bullish → 3x {leveraged_ticker}; Calm + Weak → 1x {monitor_ticker}."
+        f"{rules_line}"
     )
     return message
 
@@ -357,17 +405,21 @@ def run_bot():
     shared_data = _download_with_retry(all_tickers)
 
     strat = SMATrendFollowing(sma_window=200, t2_confirmation=True)
-    # Target portfolio: tax-advantaged = D + A2 (dual-signal + 8%/60d trailing
-    # stop + staged exit), taxable = C + A2 (same without the stop, see the
-    # RECOMMENDED ACTION note in generate_market_report).
-    a2 = dict(leverage=3.0, keep=1/3, hold=20)
+    # Primary channel: tax-advantaged reference = D + A2 (dual-signal + 8%/60d
+    # trailing stop + staged exit), taxable left-wing = VolGated C + A2 (2x QLD,
+    # gates exits at ^NDX Vol20 > 28% to skip low-vol taxable breakdowns).
     strat_d = StagedExitDualSignal(sma_window=200, atr_multiplier=2.5, t2_confirmation=False,
-                                   trailing_stop_pct=0.08, trailing_stop_cooldown_days=60, **a2)
-    strat_d_notax = StagedExitDualSignal(sma_window=200, atr_multiplier=2.5, t2_confirmation=False, **a2)
+                                   trailing_stop_pct=0.08, trailing_stop_cooldown_days=60,
+                                   leverage=3.0, keep=1/3, hold=20)
+    strat_d_notax = StagedExitDualSignal(sma_window=200, atr_multiplier=2.5, t2_confirmation=False,
+                                         leverage=2.0, keep=1/3, hold=20,
+                                         exit_vol_gate=0.28, exit_vol_window=20)
     message = generate_market_report(strat, strat_d, strat_d_notax, shared_data=shared_data)
 
+    # Tax-free right-wing channel: SMA50 3-State Vol with PureEcho V10(24/22).
     strat_s50 = SMA50ThreeStateVol(sma_window=50, atr_multiplier=1.0, vol_window=20,
-                                   vol_exit=0.31, vol_reenter=0.29)
+                                   vol_exit=0.31, vol_reenter=0.29,
+                                   short_vol_window=10, short_vol_enter=0.24, short_vol_clear=0.22)
     s50_message = generate_s50_report(strat_s50, shared_data=shared_data)
 
     # Send to Discord (each channel is independent; unset webhooks are skipped
