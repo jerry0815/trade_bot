@@ -93,11 +93,11 @@ def test_calm_pullback_below_lower_band_downgrades_to_weak_1x():
     assert st["target_leverage_next"] == pytest.approx(1.0)
 
     msg = bot.generate_s50_report(_s50(), shared_data=sub_data)
-    assert "Signal Change Detected" in msg
+    assert "TRADE:" in msg
     assert "Downgrade — SELL TQQQ, BUY 100% QQQ (1x) at next open" in msg
-    assert "PureEcho" in msg
-    assert "10d Realized Vol" in msg
-    assert len(msg) < bot.DISCORD_MAX_LEN
+    assert "S50 PureEcho" in msg
+    assert "Vol10" in msg
+    assert len(msg) < 600
 
 
 def test_classic_vol_panic_hysteresis_when_echo_disabled():
@@ -146,8 +146,8 @@ def test_pure_echo_early_clear_rearm_and_zero_lookahead():
     assert st_panic["s50_state_next"] == "DEFENSIVE"
     msg_panic = bot.generate_s50_report(_s50(), shared_data=data_panic)
     assert "PANIC" in msg_panic
-    assert "Hold **GLD** during 0x Panic" in msg_panic
-    assert len(msg_panic) < bot.DISCORD_MAX_LEN
+    assert "**GLD**" in msg_panic
+    assert len(msg_panic) < 600
 
     # 10 calm days: Vol10 drops to ~0% <= 22%, while old shock1 keeps Vol20 > 29%
     cool1 = []
@@ -163,7 +163,7 @@ def test_pure_echo_early_clear_rearm_and_zero_lookahead():
     assert st_echo["s50_state_next"] in ("BULL_3X", "WEAK_1X")
     msg_echo = bot.generate_s50_report(_s50(), shared_data=data_echo)
     assert "ECHO_CLEARED" in msg_echo
-    assert len(msg_echo) < bot.DISCORD_MAX_LEN
+    assert len(msg_echo) < 600
 
     # Second shock: Vol10 spikes > 24% while Vol20 still > 29% -> re-arms PANIC
     shock2 = []
@@ -226,7 +226,7 @@ def test_volgated_ca2_skips_low_vol_breakdown_and_exits_high_vol(monkeypatch):
     for col in ("a2_fraction", "a2_day", "base_in_market", "vol_gate_held"):
         assert gated.df_next[col].iloc[:-1].equals(gated.df[col])
 
-    # Primary report surfaces the VolGate hold cleanly and stays under 2000 chars
+    # Primary report surfaces the VolGate hold cleanly and stays compact
     strat_d = sb.StagedExitDualSignal(sma_window=200, atr_multiplier=2.5, t2_confirmation=False,
                                       trailing_stop_pct=0.08, trailing_stop_cooldown_days=60,
                                       leverage=3.0, keep=1/3, hold=20)
@@ -234,8 +234,8 @@ def test_volgated_ca2_skips_low_vol_breakdown_and_exits_high_vol(monkeypatch):
                                      strat_d, gated, shared_data=data_low)
     assert "VolGated C+A2" in msg
     assert "Hold 100% QLD" in msg
-    assert "VolGate active" in msg
-    assert len(msg) < bot.DISCORD_MAX_LEN
+    assert "VolGate hold" in msg
+    assert len(msg) < 700
 
     # Now a sharp high-vol crash (Vol20 > 28%) below lower band -> triggers A2 exit day 0!
     crash_closes = list(up) + [up[-1] * 0.65]
@@ -291,14 +291,13 @@ def test_run_bot_routes_to_both_webhooks_with_single_download(monkeypatch):
     assert len(downloads) == 1
     assert len(sent) == 2
     assert sent[0][0] == "https://example.invalid/primary"
-    assert "Market Monitor Report" in sent[0][1]
+    assert "Market Monitor" in sent[0][1]
     assert "VolGated C+A2" in sent[0][1]
     assert "QLD" in sent[0][1]
-    assert len(sent[0][1]) < bot.DISCORD_MAX_LEN
+    assert len(sent[0][1]) < 700
     assert sent[1][0] == "https://example.invalid/s50"
-    assert "SMA50 3-State Vol Monitor Report" in sent[1][1]
-    assert "PureEcho" in sent[1][1]
-    assert len(sent[1][1]) < bot.DISCORD_MAX_LEN
+    assert "S50 PureEcho" in sent[1][1]
+    assert len(sent[1][1]) < 600
 
 
 def test_run_bot_skips_s50_webhook_when_unset(monkeypatch):

@@ -165,21 +165,19 @@ def test_report_mid_window_after_stop_exit(monkeypatch):
     # Stop exit, then flat closes: D sits in cooldown while holding 1/3.
     hit = UPTREND[-1] * 0.91
     msg = _report(monkeypatch, UPTREND + [hit] * 6)
-    tax_adv, taxable = msg.split("RECOMMENDED ACTION")[1].split("• Taxable account")
-    assert "**A2 day 5/20 — holding 1/3; stop cooldown blocks re-entry, remaining 1/3 sold on day 20**" in tax_adv
+    taxable, tax_adv = msg.split("• **Tax-Adv")
     assert "**Hold 100% TQQQ**" in taxable
+    assert "**A2 day 5/20 — holding 1/3; stop cooldown blocks re-entry, remaining 1/3 sold on day 20**" in tax_adv
 
 
 def test_format_account_action_lines():
     line = bot.format_account_action("Taxable", _st("exit", 1, K, 0), "TQQQ", "GLD")
-    assert line == ("• Taxable: **Exit signal — SELL 2/3 at next open, keep 1/3 (A2 day 0/20)**"
-                    " 🔄 (trade at next open)\n"
-                    "  Target at next open: 1/3 TQQQ, rest in GLD (today: 100%) | Base signal: SELL/CASH\n"
-                    "  Signal: IN — since 2026-11-20 (7 trading days)")
+    assert line == ("• **Taxable**: **Exit signal — SELL 2/3 at next open, keep 1/3 (A2 day 0/20)** 🔄 → `1/3 TQQQ + 2/3 GLD`\n"
+                    "  IN 7d (since 2026-11-20)")
     full = bot.format_account_action("Taxable", _st("full", 1, 1, base="BUY/HOLD"), "TQQQ", "GLD")
-    assert "🔄" not in full and "Target at next open: 100% TQQQ (today: 100%)" in full
+    assert "🔄" not in full and "→ `100% TQQQ`" in full
     cash = bot.format_account_action("Taxable", _st("cash", 0, 0), "TQQQ", "GLD")
-    assert "**In cash**" in cash and "0% (cash), all in GLD (today: 0%)" in cash
+    assert "**In cash**" in cash and "→ `100% GLD`" in cash
 
 
 # --- full report ------------------------------------------------------------------
@@ -194,20 +192,19 @@ def test_format_account_action_lines():
 ])
 def test_report_recommended_action(monkeypatch, closes, expected, changed):
     msg = _report(monkeypatch, closes)
-    section = msg.split("RECOMMENDED ACTION")[1]
     # A band break moves both accounts identically (the stop doesn't fire first).
-    assert section.count(f"**{expected}**") == 2
-    assert ("Signal Change Detected" in msg) == changed
+    assert msg.count(f"**{expected}**") == 2
+    assert ("TRADE NEXT OPEN" in msg) == changed
     if changed:
-        assert "tax-advantaged and taxable account" in msg
-    assert "A2 staged exit" in section and "TRAILING STOP" in msg
+        assert "taxable & tax-advantaged" in msg
+    assert "Signals" in msg and "Defensive" in msg
 
 
 def test_report_stop_exit_alerts_only_tax_advantaged(monkeypatch):
     msg = _report(monkeypatch, UPTREND + [UPTREND[-1] * 0.91])
-    assert "Trade at next open: tax-advantaged account" in msg
-    tax_adv, taxable = msg.split("RECOMMENDED ACTION")[1].split("• Taxable account")
-    assert "SELL 2/3 at next open" in tax_adv and "**Hold 100% TQQQ**" in taxable
+    assert "TRADE NEXT OPEN: tax-advantaged" in msg
+    taxable, tax_adv = msg.split("• **Tax-Adv")
+    assert "**Hold 100% TQQQ**" in taxable and "SELL 2/3 at next open" in tax_adv
 
 
 # --- signal duration -------------------------------------------------------------
@@ -225,13 +222,13 @@ def test_account_duration_counts_from_the_exit_not_the_old_holding(monkeypatch):
 
 def test_report_shows_account_durations_and_no_stale_index_duration(monkeypatch):
     msg = _report(monkeypatch, UPTREND + [CRASH] * 6)
-    assert "Duration:" not in msg          # old single-index T+2 streak is gone
-    assert msg.split("RECOMMENDED ACTION")[1].count("Signal: OUT — exited") == 2
-    assert "close below lower band" in msg
+    assert "Duration:" not in msg
+    assert msg.count("OUT 5d (since") == 2
+    assert "🟥" in msg
     assert "PRIMARY SIGNAL" not in msg and "SECONDARY SIGNAL" not in msg
     # Report header date uses latest market bar date, not wall-clock UTC
     expected_date = pd.bdate_range("2025-01-01", periods=len(UPTREND) + 6)[-1].strftime("%Y-%m-%d")
-    assert f"({expected_date} close)" in msg
+    assert f"({expected_date})" in msg
 
 
 def test_trailing_stop_triggered_day_reports_cooldown_left(monkeypatch):
